@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use coldseek_core::{AttrValue, Attrs, Filter, HotRegion, MemBlobs, container::kind};
+use coldseek_core::{AttrValue, Attrs, BuiltFile, Filter, HotRegion, MemBlobs, container::kind};
 use coldseek_text::{FilterIndex, MAX_QUERY_TERMS, TextIndex, build_filters, build_text};
 use serde_json::Value;
 
@@ -38,6 +38,7 @@ const SECTIONS: [(u32, &str); 4] = [(2, "lengths"), (3, "page index"), (4, "term
 struct Paper {
     title: String,
     body: String,
+    categories: String,
     attrs: Attrs,
 }
 
@@ -55,19 +56,24 @@ fn load() -> Vec<Paper> {
             ("primary".into(), AttrValue::Str(categories[0].clone())),
             ("categories".into(), AttrValue::List(categories)),
         ]);
-        Paper { title: field("title"), body: field("abstract"), attrs }
+        Paper { title: field("title"), body: field("abstract"), categories: field("categories"), attrs }
     };
-    BufReader::new(file).lines().map(paper).collect()
+    let mut papers: Vec<Paper> = BufReader::new(file).lines().map(paper).collect();
+    // A stand-in for the order of a real segment, which is by vector cluster:
+    // either way, papers on one topic end up next to each other.
+    papers.sort_by(|a, b| a.categories.cmp(&b.categories));
+    papers
 }
 
-fn median(mut times: Vec<Duration>) -> Duration {
-    times.sort_unstable();
-    times[times.len() / 2]
+/// The fastest of several runs, because the machine is shared and everything
+/// that disturbs a run only makes it slower.
+fn fastest(times: impl IntoIterator<Item = Duration>) -> Duration {
+    times.into_iter().min().unwrap_or_default()
 }
 
-/// Growth from half the corpus to all of it, continued to a million documents.
-fn extrapolate(half: usize, full: usize, docs: usize) -> f64 {
-    full as f64 * (full as f64 / half as f64).powf((1e6 / docs as f64).log2())
+/// Continues the growth seen from half a sample to all of it.
+fn extrapolate(half: usize, full: usize, times_larger: f64) -> f64 {
+    full as f64 * (full as f64 / half as f64).powf(times_larger.log2())
 }
 
 #[tokio::test]
@@ -85,14 +91,14 @@ async fn arxiv_text() {
         (built.bytes.len() as u64 - built.hot_len) as f64 / 1e6,
         built.hot_len as f64 / 1e6
     );
-    let half = build_text(&docs[..docs.len() / 2]).unwrap();
-    report_hot(&built.bytes, &half.bytes, docs.len());
+    // Evenly spaced documents, so that growth is not mixed with changing topics.
+    let part = |step| build_text(&docs.iter().step_by(step).copied().collect::<Vec<_>>()).unwrap();
+    report_hot(&[part(4), part(2), built.clone()], docs.len());
 
     let (blobs, file) = store(&built);
     let started = Instant::now();
     let index = TextIndex::open(&blobs, &file).await.unwrap();
     println!("opened in {:.1?}, memory_bytes {:.2} MB", started.elapsed(), index.memory_bytes() as f64 / 1e6);
-    drop((built, half));
 
     let common = most_common_terms(&docs);
     println!(
@@ -117,18 +123,31 @@ async fn arxiv_text() {
     }
 }
 
-fn report_hot(full: &bytes::Bytes, half: &bytes::Bytes, docs: usize) {
-    let section =
-        |file: &bytes::Bytes, tag| HotRegion::parse(kind::TEXT, file.clone()).unwrap().section(tag).unwrap().len();
-    let mut total = 0.0;
+/// `files` hold a quarter, half and all of the documents.
+fn report_hot(files: &[BuiltFile; 3], docs: usize) {
+    let to_million = 1e6 / docs as f64;
+    let (mut total, mut predicted, mut actual) = (0.0, 0.0, 0);
     for (tag, name) in SECTIONS {
-        let (h, f) = (section(half, tag), section(full, tag));
-        let million = extrapolate(h, f, docs);
+        let sizes = files
+            .each_ref()
+            .map(|f| HotRegion::parse(kind::TEXT, f.bytes.clone()).unwrap().section(tag).unwrap().len());
+        let million = extrapolate(sizes[1], sizes[2], to_million);
         total += million;
-        let per_doc = f as f64 / docs as f64;
-        println!("  {name:<11} {:>9} bytes, {per_doc:.1}/doc, at 1M (extrapolated) {:.1} MB", f, million / 1e6);
+        predicted += extrapolate(sizes[0], sizes[1], 2.0);
+        actual += sizes[2];
+        println!(
+            "  {name:<11} {:>9} bytes, {:.1}/doc, at 1M (EXTRAPOLATED) {:.1} MB",
+            sizes[2],
+            sizes[2] as f64 / docs as f64,
+            million / 1e6
+        );
     }
-    println!("  hot total at 1M docs, EXTRAPOLATED from growth between half and all: {:.1} MB", total / 1e6);
+    println!("  hot total at 1M docs (EXTRAPOLATED) {:.1} MB", total / 1e6);
+    println!(
+        "  check: a quarter and a half predict {:.2} MB for all, actual {:.2} MB",
+        predicted / 1e6,
+        actual as f64 / 1e6
+    );
 }
 
 fn most_common_terms(docs: &[(&str, &str)]) -> Vec<(String, u32)> {
@@ -159,7 +178,7 @@ async fn measure(blobs: &MemBlobs, index: &TextIndex, label: &str, query: &[Stri
             index.search(blobs, query, &stats, k, None).await.unwrap();
             times.push(started.elapsed());
         }
-        line += &format!("  k={k} {:>7.1?}", median(times));
+        line += &format!("  k={k} {:>7.1?}", fastest(times));
     }
     println!("{line}  read {:.1} KB", blobs.calls().last().unwrap().1 as f64 / 1e3);
 }
@@ -169,7 +188,7 @@ async fn measure(blobs: &MemBlobs, index: &TextIndex, label: &str, query: &[Stri
 async fn arxiv_filters() {
     let attrs: Vec<Attrs> = load().into_iter().map(|p| p.attrs).collect();
     let built = build_filters(&attrs).unwrap();
-    let half = build_filters(&attrs[..attrs.len() / 2]).unwrap();
+    let half = build_filters(&attrs.iter().step_by(2).cloned().collect::<Vec<_>>()).unwrap();
     let (blobs, file) = store(&built);
     let started = Instant::now();
     let index = FilterIndex::open(&blobs, &file).await.unwrap();
@@ -180,7 +199,7 @@ async fn arxiv_filters() {
     println!(
         "memory {:.2} MB, at 1M (EXTRAPOLATED) {:.1} MB",
         memory as f64 / 1e6,
-        extrapolate(half, memory, attrs.len()) / 1e6
+        extrapolate(half, memory, 1e6 / attrs.len() as f64) / 1e6
     );
 
     let category = |c: &str| Filter::Eq { attr: "categories".into(), value: AttrValue::Str(c.into()) };
@@ -200,7 +219,7 @@ async fn arxiv_filters() {
             std::hint::black_box(index.eval(&filter));
             started.elapsed()
         });
-        let took = median(times.collect());
+        let took = fastest(times);
         let rows = index.eval(&filter);
         println!("{label:<24} {:>6} rows in {took:.1?}", rows.len());
         assert!(attrs.iter().zip(0u32..).all(|(a, row)| filter.matches(a) == rows.contains(row)));

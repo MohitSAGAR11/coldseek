@@ -14,7 +14,10 @@ pub(crate) struct Segment<'a> {
     pub(crate) dict: &'a Dict,
     /// One length code per row.
     pub(crate) lengths: &'a [u8],
+    /// Scores under the statistics of the whole corpus.
     pub(crate) scorer: Scorer,
+    /// Scores under this segment's own, which the block peaks refer to.
+    pub(crate) own: Scorer,
 }
 
 impl Segment<'_> {
@@ -22,6 +25,9 @@ impl Segment<'_> {
         self.lengths.len() as u32
     }
 }
+
+/// A list is sparse if its blocks span more rows than this on average.
+const SPARSE_SPAN: u32 = 4096;
 
 struct Block {
     last_row: u32,
@@ -34,12 +40,14 @@ pub(crate) struct PostingList {
     weight: f64,
     df: usize,
     data: Bytes,
+    /// A sparse list is decoded once, as a single block of any size. Otherwise
+    /// a block holds `BLOCK` postings and is decoded when needed.
     blocks: Vec<Block>,
     /// The block `rows` and `tfs` currently hold.
     loaded: Option<usize>,
-    rows: [u32; BLOCK],
-    tfs: [u32; BLOCK],
-    /// Blocks decoded so far, for tests of how much pruning saves.
+    rows: Vec<u32>,
+    tfs: Vec<u32>,
+    /// Postings decoded so far, for tests of how much pruning saves.
     #[cfg(test)]
     pub(crate) decoded: usize,
 }
@@ -54,30 +62,49 @@ impl PostingList {
             data,
             blocks: vec![],
             loaded: None,
-            rows: [0; BLOCK],
-            tfs: [0; BLOCK],
+            rows: vec![],
+            tfs: vec![],
             #[cfg(test)]
             decoded: 0,
         };
         match &info.place {
             Place::Inline { row, tf } => {
-                (list.rows[0], list.tfs[0]) = (*row, *tf);
-                list.set_only_block(segment)?;
+                (list.rows, list.tfs) = (vec![*row], vec![*tf]);
+                list.become_one_block(segment)?;
             }
-            Place::Cold { .. } if df <= BLOCK => {
-                if block_len(&list.data, df)? != list.data.len() {
-                    return Err(corrupt("posting list has the wrong length"));
-                }
-                read_block(&list.data, 0, segment.rows(), &mut list.rows[..df], &mut list.tfs[..df])?;
-                list.set_only_block(segment)?;
+            Place::Cold { .. } if df.div_ceil(BLOCK) <= segment.rows().div_ceil(SPARSE_SPAN) as usize => {
+                list.decode_all(segment)?;
+                list.become_one_block(segment)?;
             }
-            Place::Cold { first_block, .. } => list.index_blocks(segment, *first_block)?,
+            Place::Cold { first_block, .. } => {
+                (list.rows, list.tfs) = (vec![0; BLOCK], vec![0; BLOCK]);
+                list.index_blocks(segment, *first_block)?;
+            }
         }
         Ok(list)
     }
 
-    /// A list of one block is decoded up front, so its bound can be exact.
-    fn set_only_block(&mut self, segment: &Segment) -> Result<()> {
+    fn decode_all(&mut self, segment: &Segment) -> Result<()> {
+        (self.rows, self.tfs) = (vec![0; self.df], vec![0; self.df]);
+        let mut data = &self.data[..];
+        let mut next = 0;
+        for (rows, tfs) in self.rows.chunks_mut(BLOCK).zip(self.tfs.chunks_mut(BLOCK)) {
+            read_block(data, next, segment.rows(), rows, tfs)?;
+            data = &data[block_len(data, rows.len())?..];
+            next = rows[rows.len() - 1] + 1;
+        }
+        if !data.is_empty() {
+            return Err(corrupt("posting list has the wrong length"));
+        }
+        #[cfg(test)]
+        {
+            self.decoded += self.df;
+        }
+        Ok(())
+    }
+
+    /// For a list held decoded, whose bound can therefore be exact.
+    fn become_one_block(&mut self, segment: &Segment) -> Result<()> {
         let last_row = self.rows[self.df - 1];
         if last_row >= segment.rows() {
             return Err(corrupt("row out of bounds"));
@@ -95,8 +122,7 @@ impl PostingList {
             if self.blocks.last().is_some_and(|b| b.last_row >= info.last_row) || info.last_row >= segment.rows() {
                 return Err(corrupt("blocks are out of order"));
             }
-            let max_tf = if info.max_tf == u8::MAX { u32::MAX } else { info.max_tf.into() };
-            let bound = segment.scorer.points(self.weight, max_tf, info.min_length);
+            let bound = segment.scorer.bound(self.weight, info.peak, &segment.own);
             let start = u32::try_from(offset).map_err(|_| corrupt("posting list too long"))?;
             self.blocks.push(Block { last_row: info.last_row, offset: start, bound });
             let rest = self.data.get(offset..).ok_or_else(|| corrupt("posting list is cut short"))?;
@@ -108,7 +134,12 @@ impl PostingList {
         Ok(())
     }
 
-    /// Postings in a block. All but the last are full.
+    /// Whether the whole list is decoded.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.blocks.len() == 1
+    }
+
+    /// Postings in a block of a dense list. All but the last are full.
     fn count(&self, block: usize) -> usize {
         (self.df - block * BLOCK).min(BLOCK)
     }
@@ -157,14 +188,18 @@ impl PostingList {
         self.loaded = Some(block);
         #[cfg(test)]
         {
-            self.decoded += 1;
+            self.decoded += count;
         }
         Ok(())
     }
 
     /// Rows of the loaded block.
     pub(crate) fn rows(&self) -> &[u32] {
-        self.loaded.map_or(&[], |block| &self.rows[..self.count(block)])
+        match self.loaded {
+            Some(_) if self.is_whole() => &self.rows,
+            Some(block) => &self.rows[..self.count(block)],
+            None => &[],
+        }
     }
 
     /// Points of the posting at `i` in the loaded block.

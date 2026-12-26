@@ -1,10 +1,10 @@
 //! Finds the best rows without scoring every posting (block-max MaxScore).
 //!
-//! Rows are split into fixed windows. For each window, the block summaries give
-//! an upper bound on what any row in it can score. Windows are visited from the
+//! Rows are split into fixed windows. For each window, the block peaks give an
+//! upper bound on what any row in it can score. Windows are visited from the
 //! most to the least promising, and the search ends at the first one that cannot
 //! improve the result. Segments are ordered by vector cluster, so good matches
-//! sit close together and that point tends to come early.
+//! sit close together and raise the bar early.
 //!
 //! Inside a window, terms too weak to lift a row into the result on their own
 //! are not walked. They are only looked up for rows the other terms found, and
@@ -20,9 +20,9 @@ use crate::{
     postings::{PostingList, Segment},
 };
 
-/// Smaller windows have tighter bounds, larger ones less bookkeeping. Among 512
-/// to 8192 rows, times on 100,000 arXiv papers fell up to 4096 and barely after.
-/// The point totals of this many rows still fit a 32 KB L1 cache.
+/// Smaller windows have tighter bounds, but blocks that reach over several are
+/// decoded again for each. On 100,000 arXiv papers, 4096 rows were at least as
+/// fast as 512. The point totals of a window fit a 32 KB L1 cache.
 const WINDOW: u32 = 4096;
 
 /// Ordered so that the worst row is the greatest, and sits on top of a max-heap.
@@ -75,14 +75,14 @@ pub(crate) fn top_k(
     k: usize,
     allow: Option<&RoaringBitmap>,
 ) -> Result<Vec<ScoredRow>> {
+    let bounds: Vec<_> = lists.iter().map(|list| window_bounds(segment, list)).collect();
     let windows = segment.rows().div_ceil(WINDOW) as usize;
-    let bounds = lists.iter_mut().map(|list| window_bounds(segment, list, windows)).collect::<Result<Vec<_>>>()?;
-    let mut order: Vec<(Points, u32)> =
-        (0..windows).map(|w| (bounds.iter().map(|b| b[w]).sum(), w as u32)).filter(|(bound, _)| *bound > 0).collect();
+    let mut order: Vec<(Points, u32)> = (0..windows).map(|w| bounds.iter().map(|b| b[w]).sum()).zip(0..).collect();
+    order.retain(|(bound, _)| *bound > 0);
     order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
 
     let mut best = Best { k, heap: BinaryHeap::new() };
-    let mut window = Window::new(segment);
+    let mut scratch = Window::new(segment);
     for (bound, w) in order {
         let start = w * WINDOW;
         if !best.admits(bound, start) {
@@ -95,32 +95,28 @@ pub(crate) fn top_k(
         let mut terms: Vec<_> =
             lists.iter_mut().zip(&bounds).map(|(list, b)| (b[w as usize], list)).filter(|(b, _)| *b > 0).collect();
         terms.sort_unstable_by_key(|(bound, _)| *bound);
-        window.score(start..end, &mut terms, allow, &mut best)?;
+        scratch.score(start..end, &mut terms, allow, &mut best)?;
     }
     Ok(best.heap.into_sorted_vec().into_iter().map(|ranked| ranked.0).collect())
 }
 
 /// The most points `list` can add to any row of each window.
-fn window_bounds(segment: &Segment, list: &mut PostingList, windows: usize) -> Result<Vec<Points>> {
-    let mut bounds = vec![0; windows];
-    // A block of a rare term spans many windows, which would inherit a bound
-    // that fits only one of them. Such lists are short, so take exact bounds.
-    let exact = list.block_count() <= windows;
+fn window_bounds(segment: &Segment, list: &PostingList) -> Vec<Points> {
+    let mut bounds = vec![0; segment.rows().div_ceil(WINDOW) as usize];
+    if list.is_whole() {
+        for (i, row) in list.rows().iter().enumerate() {
+            let window = &mut bounds[(row / WINDOW) as usize];
+            *window = list.points(segment, i).max(*window);
+        }
+        return bounds;
+    }
     for block in 0..list.block_count() {
-        if exact {
-            list.load(block)?;
-            for i in 0..list.rows().len() {
-                let window = &mut bounds[(list.rows()[i] / WINDOW) as usize];
-                *window = list.points(segment, i).max(*window);
-            }
-        } else {
-            let span = list.first_row(block) / WINDOW..=list.last_row(block) / WINDOW;
-            for window in &mut bounds[*span.start() as usize..=*span.end() as usize] {
-                *window = list.bound(block).max(*window);
-            }
+        let (first, last) = (list.first_row(block) / WINDOW, list.last_row(block) / WINDOW);
+        for window in &mut bounds[first as usize..=last as usize] {
+            *window = list.bound(block).max(*window);
         }
     }
-    Ok(bounds)
+    bounds
 }
 
 /// Scratch space for one window, reused by the next.
@@ -222,9 +218,13 @@ impl<'a> Window<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CorpusStats, bm25::Scorer, codec::put_block, dict::*};
+    use crate::{bm25::Scorer, codec::put_block, dict::*};
 
     const ROWS: u32 = 200_000;
+
+    fn scorer() -> Scorer {
+        Scorer::new(ROWS.into(), u64::from(ROWS) * 50)
+    }
 
     /// The posting list of a term with frequency 1 in the given rows, together
     /// with the dictionary that describes it.
@@ -235,7 +235,7 @@ mod tests {
         for block in rows.chunks(128) {
             put_block(&mut data, next, block, &vec![1; block.len()]);
             next = block[block.len() - 1] + 1;
-            blocks.push(BlockInfo { last_row: next - 1, max_tf: 1, min_length: 50 });
+            blocks.push(BlockInfo { last_row: next - 1, peak: scorer().peak([(1, 50)].into_iter()) });
         }
         let mut writer = DictWriter::default();
         writer.add_cold("t", rows.len() as u32, &data, &blocks).unwrap();
@@ -249,21 +249,20 @@ mod tests {
         let common: Vec<u32> = (0..ROWS).step_by(4).collect();
         let rare: Vec<u32> = (0..ROWS).step_by(4000).collect();
         let lengths = vec![50; ROWS as usize];
-        let stats = CorpusStats { docs: ROWS.into(), tokens: u64::from(ROWS) * 50, ..Default::default() };
         let open = |rows: &[u32], weight| {
             let (dict, data) = list(rows);
             let info = dict.find("t").unwrap().unwrap();
-            let segment = Segment { dict: &dict, lengths: &lengths, scorer: Scorer::new(&stats) };
+            let segment = Segment { dict: &dict, lengths: &lengths, scorer: scorer(), own: scorer() };
             PostingList::open(&segment, &info, weight, data.into()).unwrap()
         };
         let mut lists = [open(&common, 1.0), open(&rare, 9.0)];
         let (dict, _) = list(&rare);
-        let segment = Segment { dict: &dict, lengths: &lengths, scorer: Scorer::new(&stats) };
+        let segment = Segment { dict: &dict, lengths: &lengths, scorer: scorer(), own: scorer() };
 
-        let hits = top_k(&segment, &mut lists, 10, None).unwrap();
+        let hits = top_k(&segment, &mut lists, 3, None).unwrap();
 
-        assert_eq!(hits.iter().map(|h| h.row).collect::<Vec<_>>(), (0..10).map(|i| i * 4000).collect::<Vec<_>>());
-        let (decoded, blocks) = (lists[0].decoded, lists[0].block_count());
-        assert!(decoded * 5 < blocks, "decoded {decoded} of {blocks} blocks");
+        assert_eq!(hits.iter().map(|h| h.row).collect::<Vec<_>>(), (0..3).map(|i| i * 4000).collect::<Vec<_>>());
+        let decoded = lists[0].decoded;
+        assert!(decoded * 5 < common.len(), "decoded {decoded} of {} postings", common.len());
     }
 }

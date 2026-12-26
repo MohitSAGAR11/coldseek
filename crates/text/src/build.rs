@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use coldseek_core::{BuiltFile, ContainerWriter, Error, Result, container::kind};
 
 use crate::{
-    bm25::{encode_length, for_each_weighted_term},
+    bm25::{Scorer, encode_length, for_each_weighted_term},
     codec::{BLOCK, Reader, put_block, put_varint},
     dict::{BlockInfo, DictWriter},
     index::section,
@@ -77,11 +77,16 @@ impl Inverter {
     fn finish(mut self) -> Result<BuiltFile> {
         let mut terms: Vec<(String, u32)> = std::mem::take(&mut self.ids).into_iter().collect();
         terms.sort_unstable();
+        let scorer = Scorer::new(self.lengths.len() as u64, self.tokens);
         let mut dict = DictWriter::default();
         let mut cold = Vec::new();
         for (term, id) in terms {
             let list = std::mem::take(&mut self.postings[id as usize]);
-            write_list(&mut dict, &mut cold, &term, &list, &self.lengths)?;
+            let summarize = |rows: &[u32], tfs: &[u32]| BlockInfo {
+                last_row: rows.last().copied().unwrap_or_default(),
+                peak: scorer.peak(tfs.iter().copied().zip(rows.iter().map(|row| self.lengths[*row as usize]))),
+            };
+            write_list(&mut dict, &mut cold, &term, &list, summarize)?;
         }
         let mut meta = Vec::new();
         for value in [FORMAT, self.lengths.len() as u64, self.tokens] {
@@ -99,7 +104,13 @@ impl Inverter {
     }
 }
 
-fn write_list(dict: &mut DictWriter, cold: &mut Vec<u8>, term: &str, list: &Growing, lengths: &[u8]) -> Result<()> {
+fn write_list(
+    dict: &mut DictWriter,
+    cold: &mut Vec<u8>,
+    term: &str,
+    list: &Growing,
+    summarize: impl Fn(&[u32], &[u32]) -> BlockInfo,
+) -> Result<()> {
     let start = cold.len();
     let mut reader = Reader::new(&list.bytes);
     let (mut rows, mut tfs) = (Vec::with_capacity(BLOCK), Vec::with_capacity(BLOCK));
@@ -114,19 +125,11 @@ fn write_list(dict: &mut DictWriter, cold: &mut Vec<u8>, term: &str, list: &Grow
         }
         if rows.len() == BLOCK || i == list.df {
             put_block(cold, next, &rows, &tfs);
-            blocks.push(summarize(&rows, &tfs, lengths));
+            blocks.push(summarize(&rows, &tfs));
             next = row + 1;
             rows.clear();
             tfs.clear();
         }
     }
     dict.add_cold(term, list.df, &cold[start..], &blocks)
-}
-
-fn summarize(rows: &[u32], tfs: &[u32], lengths: &[u8]) -> BlockInfo {
-    BlockInfo {
-        last_row: rows.last().copied().unwrap_or_default(),
-        max_tf: tfs.iter().max().map_or(0, |tf| u8::try_from(*tf).unwrap_or(u8::MAX)),
-        min_length: rows.iter().map(|row| lengths[*row as usize]).min().unwrap_or_default(),
-    }
 }

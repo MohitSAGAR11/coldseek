@@ -104,7 +104,12 @@ impl TextIndex {
             }
         }
         let data = self.fetch(reader, found.iter().map(|(_, info)| info)).await?;
-        let segment = Segment { dict: &self.dict, lengths: &self.lengths, scorer: Scorer::new(stats) };
+        let segment = Segment {
+            dict: &self.dict,
+            lengths: &self.lengths,
+            scorer: Scorer::new(stats.docs, stats.tokens),
+            own: Scorer::new(self.lengths.len() as u64, self.tokens),
+        };
         let mut lists = found
             .iter()
             .zip(data)

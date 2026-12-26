@@ -61,20 +61,48 @@ fn decode_length(code: u8) -> u32 {
 }
 
 pub(crate) struct Scorer {
-    /// `1 / (k1 * (1 - b + b * len / avg_len))` for each length code.
+    average_length: f64,
+    /// `1 / norm`, where `norm = k1 * (1 - b + b * len / avg_len)`, for each
+    /// length code.
     inverse_norm: [f64; 256],
 }
 
+/// The best `tf / (tf + norm)` in a block of postings, under the average length
+/// of the segment it is stored in, rounded up to 16 bits.
+///
+/// It bounds the block under any other average too. With a smaller average every
+/// norm grows and every score falls, so the bound still holds. With an average
+/// `1/r` times as large, a norm shrinks to no less than `r` times itself, which
+/// `Scorer::bound` accounts for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Peak(pub(crate) u16);
+
 impl Scorer {
-    pub(crate) fn new(stats: &CorpusStats) -> Self {
-        let average = if stats.tokens == 0 { 1.0 } else { stats.tokens as f64 / stats.docs.max(1) as f64 };
-        let norm = |code: usize| K1 * (1.0 - B + B * f64::from(decode_length(code as u8)) / average);
-        Self { inverse_norm: std::array::from_fn(|code| 1.0 / norm(code)) }
+    pub(crate) fn new(docs: u64, tokens: u64) -> Self {
+        let average_length = if tokens == 0 { 1.0 } else { tokens as f64 / docs.max(1) as f64 };
+        let norm = |code: usize| K1 * (1.0 - B + B * f64::from(decode_length(code as u8)) / average_length);
+        Self { average_length, inverse_norm: std::array::from_fn(|code| 1.0 / norm(code)) }
+    }
+
+    /// The highest of `(tf, length code)` pairs, scored by the segment's own
+    /// statistics. The extra step on top covers every rounding error.
+    pub(crate) fn peak(&self, postings: impl Iterator<Item = (u32, u8)>) -> Peak {
+        let share = |(tf, code): (u32, u8)| 1.0 - 1.0 / (1.0 + f64::from(tf) * self.inverse_norm[usize::from(code)]);
+        let best = postings.map(share).fold(0.0, f64::max);
+        Peak(((best * f64::from(u16::MAX)).ceil() as u16).saturating_add(1))
+    }
+
+    /// The most points a posting under `peak` can earn, where `segment` is the
+    /// scorer `peak` was made with.
+    pub(crate) fn bound(&self, weight: f64, peak: Peak, segment: &Self) -> Points {
+        let share = f64::from(peak.0) / f64::from(u16::MAX);
+        let shrink = (segment.average_length / self.average_length).min(1.0);
+        (weight * share / (share + shrink * (1.0 - share)) * POINT) as Points
     }
 
     /// `weight - weight / (1 + tf / norm)` is the textbook fraction rearranged.
     /// Every step of it is monotonic even after rounding, so a larger `tf` or a
-    /// smaller length can never give fewer points. Block bounds rely on that.
+    /// smaller length can never give fewer points.
     pub(crate) fn points(&self, weight: f64, tf: u32, length_code: u8) -> Points {
         let inverse = self.inverse_norm[usize::from(length_code)];
         // At least one point, so that a match is never mistaken for no match.
@@ -148,11 +176,26 @@ mod tests {
         fn more_occurrences_or_a_shorter_document_never_score_less(
             tf in 1u32..100_000, code in 1u8..=255, weight in 0.0f64..1e6, tokens in 0u64..1_000_000_000,
         ) {
-            let scorer = Scorer::new(&CorpusStats { docs: 1000, tokens, ..Default::default() });
+            let scorer = Scorer::new(1000, tokens);
             let here = scorer.points(weight, tf, code);
             prop_assert!(scorer.points(weight, tf + 1, code) >= here);
             prop_assert!(scorer.points(weight, u32::MAX, code) >= here);
             prop_assert!(scorer.points(weight, tf, code - 1) >= here);
+        }
+
+        #[test]
+        fn a_peak_bounds_its_block_under_any_statistics(
+            postings in proptest::collection::vec((prop_oneof![1u32..8, 1u32..=u32::MAX], any::<u8>()), 1..20),
+            weight in 1e-6f64..1e6, own in 0u64..1_000_000, other in prop_oneof![0u64..1_000_000, 0u64..1_000_000_000],
+        ) {
+            let (segment, query) = (Scorer::new(1000, own), Scorer::new(1000, other));
+            let peak = segment.peak(postings.iter().copied());
+            let bound = query.bound(weight, peak, &segment);
+            let best = postings.iter().map(|(tf, code)| query.points(weight, *tf, *code)).max().unwrap();
+            prop_assert!(best <= bound, "{} > {}", best, bound);
+            if own == other {
+                prop_assert!(bound as f64 <= best as f64 + weight * POINT * 5e-5 + 1.0, "{} is far above {}", bound, best);
+            }
         }
     }
 }

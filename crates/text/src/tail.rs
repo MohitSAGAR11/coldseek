@@ -47,7 +47,7 @@ impl CorpusStats {
 pub fn score_docs(terms: &[String], stats: &CorpusStats, docs: &[(&str, &str)]) -> Vec<ScoredRow> {
     let plan = plan_query(terms, stats);
     let mut counter = TermCounter::new(plan.iter().map(|planned| planned.term));
-    let scorer = Scorer::new(stats);
+    let scorer = Scorer::new(stats.docs, stats.tokens);
     let mut out = Vec::new();
     for (doc, row) in docs.iter().zip(0u32..) {
         let length = encode_length(counter.count(*doc));

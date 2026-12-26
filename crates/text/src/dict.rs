@@ -11,7 +11,7 @@
 //! entry:      shared:u8 rest:u8 bytes.. df:varint place
 //! place:      row:varint tf:varint         when df = 1, so half the terms need no read
 //!             len:varint crc:u32           otherwise
-//! block info: { last_row:u32 max_tf:u8 min_length:u8 } per 128 postings, when df > 128
+//! block info: { last_row:u32 peak:u16 } per 128 postings, when df > 128
 //! ```
 //!
 //! One checksum covers a term's whole posting list, because a search always
@@ -22,7 +22,10 @@ use std::{cmp::Ordering, ops::Range};
 use bytes::Bytes;
 use coldseek_core::{Error, Result};
 
-use crate::codec::{BLOCK, Reader, corrupt, put_varint};
+use crate::{
+    bm25::Peak,
+    codec::{BLOCK, Reader, corrupt, put_varint},
+};
 
 const PAGE: usize = 16;
 const BLOCK_INFO: usize = 6;
@@ -42,16 +45,11 @@ pub(crate) struct TermInfo {
     pub(crate) place: Place,
 }
 
-/// Summary of one block of postings. No posting in the block has a higher term
-/// frequency than `max_tf` or a shorter document than `min_length`. Scores rise
-/// with one and fall with the other whatever the corpus statistics are, so the
-/// two together bound the block under any statistics a query brings.
+/// Where a block of postings ends, and the best score in it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct BlockInfo {
     pub(crate) last_row: u32,
-    /// Saturates at 255, which then means "any frequency".
-    pub(crate) max_tf: u8,
-    pub(crate) min_length: u8,
+    pub(crate) peak: Peak,
 }
 
 fn has_block_info(df: u32) -> bool {
@@ -113,7 +111,7 @@ impl DictWriter {
         if has_block_info(df) {
             for block in blocks {
                 self.blocks.extend_from_slice(&block.last_row.to_le_bytes());
-                self.blocks.extend_from_slice(&[block.max_tf, block.min_length]);
+                self.blocks.extend_from_slice(&block.peak.0.to_le_bytes());
             }
         }
         Ok(())
@@ -254,8 +252,7 @@ impl Dict {
         let bytes = self.blocks.get(start..start + len).ok_or_else(|| corrupt("block info out of bounds"))?;
         Ok(bytes.chunks_exact(BLOCK_INFO).map(|b| BlockInfo {
             last_row: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-            max_tf: b[4],
-            min_length: b[5],
+            peak: Peak(u16::from_le_bytes([b[4], b[5]])),
         }))
     }
 }
@@ -267,7 +264,7 @@ mod tests {
 
     fn sample(terms: &[String]) -> (DictSections, u64) {
         let mut writer = DictWriter::default();
-        let blocks = [BlockInfo { last_row: 9, max_tf: 3, min_length: 4 }; 2];
+        let blocks = [BlockInfo { last_row: 9, peak: Peak(7) }; 2];
         let mut cold = 0;
         for (i, term) in terms.iter().enumerate() {
             match i % 3 {
