@@ -45,6 +45,10 @@ impl ManifestStore {
         Self { store, key: Path::from(ns.manifest()), retry: Retry::new(ATTEMPTS, TIMEOUT, BACKOFF, seed) }
     }
 
+    pub(crate) fn requests(&self) -> u64 {
+        self.retry.requests()
+    }
+
     pub async fn load(&self) -> Result<Option<(Manifest, ManifestVersion)>> {
         let Some(object) = self.retry.read(self.store.as_ref(), &self.key).await? else { return Ok(None) };
         Ok(Some((decode(&object.bytes)?, ManifestVersion(object.version))))

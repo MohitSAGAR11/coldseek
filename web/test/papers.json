@@ -1,0 +1,153 @@
+[
+ {
+  "id": "0704.1269",
+  "title": "Phase Transitions in the Coloring of Random Graphs",
+  "text": "We consider the problem of coloring the vertices of a large sparse random graph with a given number of colors so that no adjacent vertices have the same color. Using the cavity method, we present a detailed and systematic analytical study of the space of proper colorings (solutions). We show that for a fixed number of colors and as the average vertex degree (number of constraints) increases, the set of solutions undergoes several phase transitions similar to those observed in the mean field theory of glasses. First, at the clustering transition, the entropically dominant part of the phase space decomposes into an exponential number of pure states so that beyond this transition a uniform sampling of solutions becomes hard. Afterward, the space of solutions condenses over a finite number of the largest states and consequently the total entropy of solutions becomes smaller than the annealed one. Another transition takes place when in all the entropically dominant states a finite fraction of nodes freezes so that each of these nodes is allowed a single color in all the solutions inside the state. Eventually, above the coloring threshold, no more solutions are available. We compute all the critical connectivities for Erdos-Renyi and regular random graphs and determine their asymptotic values for large number of colors. Finally, we discuss the algorithmic consequences of our findings. We argue that the onset of computational hardness is not associated with the clustering transition and we suggest instead that the freezing transition might be the relevant phenomenon. We also discuss the performance of a simple local Walk-COL algorithm and of the belief propagation algorithm in the light of our results.",
+  "attrs": {
+   "year": 2007,
+   "month": 4,
+   "primary": "cond-mat.dis-nn",
+   "categories": [
+    "cond-mat.dis-nn",
+    "cond-mat.stat-mech",
+    "cs.CC"
+   ]
+  }
+ },
+ {
+  "id": "0704.1821",
+  "title": "The S-parameter in Holographic Technicolor Models",
+  "text": "We study the S parameter, considering especially its sign, in models of electroweak symmetry breaking (EWSB) in extra dimensions, with fermions localized near the UV brane. Such models are conjectured to be dual to 4D strong dynamics triggering EWSB. The motivation for such a study is that a negative value of S can significantly ameliorate the constraints from electroweak precision data on these models, allowing lower mass scales (TeV or below) for the new particles and leading to easier discovery at the LHC. We first extend an earlier proof of S>0 for EWSB by boundary conditions in arbitrary metric to the case of general kinetic functions for the gauge fields or arbitrary kinetic mixing. We then consider EWSB in the bulk by a Higgs VEV showing that S is positive for arbitrary metric and Higgs profile, assuming that the effects from higher-dimensional operators in the 5D theory are sub-leading and can therefore be neglected. For the specific case of AdS_5 with a power law Higgs profile, we also show that S ~ + O(1), including effects of possible kinetic mixing from higher-dimensional operator (of NDA size) in the $5D$ theory. Therefore, our work strongly suggests that S is positive in calculable models in extra dimensions.",
+  "attrs": {
+   "year": 2007,
+   "month": 4,
+   "primary": "hep-ph",
+   "categories": [
+    "hep-ph"
+   ]
+  }
+ },
+ {
+  "id": "0704.2264",
+  "title": "Graphs with chromatic roots in the interval (1,2)",
+  "text": "We present an infinite family of 3-connected non-bipartite graphs with chromatic roots in the interval (1,2) thus resolving a conjecture of Jackson's in the negative. In addition, we briefly consider other graph classes that are conjectured to have no chromatic roots in (1,2).",
+  "attrs": {
+   "year": 2007,
+   "month": 4,
+   "primary": "math.CO",
+   "categories": [
+    "math.CO"
+   ]
+  }
+ },
+ {
+  "id": "0704.2617",
+  "title": "Regions without complex zeros for chromatic polynomials on graphs with bounded degree",
+  "text": "We prove that the chromatic polynomial $P_\\mathbb{G}(q)$ of a finite graph $\\mathbb{G}$ of maximal degree $\\D$ is free of zeros for $\\card q\\ge C^*(\\D)$ with $$ C^*(\\D) = \\min_{0<x<2^{1\\over \\D}-1} {(1+x)^{\\D-1}\\over x [2-(1+x)^\\D]} $$ This improves results by Sokal (2001) and Borgs (2005). Furthermore, we present a strengthening of this condition for graphs with no triangle-free vertices.",
+  "attrs": {
+   "year": 2007,
+   "month": 4,
+   "primary": "math-ph",
+   "categories": [
+    "math-ph",
+    "math.CO",
+    "math.MP"
+   ]
+  }
+ },
+ {
+  "id": "0704.2650",
+  "title": "Proper path-factors and interval edge-coloring of (3,4)-biregular bigraphs",
+  "text": "An interval coloring of a graph G is a proper coloring of E(G) by positive integers such that the colors on the edges incident to any vertex are consecutive. A (3,4)-biregular bigraph is a bipartite graph in which each vertex of one part has degree 3 and each vertex of the other has degree 4; it is unknown whether these all have interval colorings. We prove that G has an interval coloring using 6 colors when G is a (3,4)-biregular bigraph having a spanning subgraph whose components are paths with endpoints at 3-valent vertices and lengths in {2,4,6,8}. We provide sufficient conditions for the existence of such a subgraph.",
+  "attrs": {
+   "year": 2007,
+   "month": 4,
+   "primary": "math.CO",
+   "categories": [
+    "math.CO"
+   ]
+  }
+ },
+ {
+  "id": "0704.3777",
+  "title": "On the Theory of Colorful Graphs",
+  "text": "The theory of colorful graphs can be developed by working in Galois field modulo (p), p > 2 and a prime number. The paper proposes a program of possible conversion of graph theory into a pleasant colorful appearance. We propose to paint the usual black (indicating presence of an edge) and white (indicating absence of an edge) edges of graphs using multitude of colors and study their properties. All colorful graphs considered here are simple, i.e. not having any multiple edges or self-loops. This paper is an invitation to the program of generalizing usual graph theory in this direction.",
+  "attrs": {
+   "year": 2007,
+   "month": 4,
+   "primary": "math.GM",
+   "categories": [
+    "math.GM"
+   ]
+  }
+ },
+ {
+  "id": "0705.0422",
+  "title": "Frugal Colouring of Graphs",
+  "text": "A $k$-frugal colouring of a graph $G$ is a proper colouring of the vertices of $G$ such that no colour appears more than $k$ times in the neighbourhood of a vertex. This type of colouring was introduced by Hind, Molloy and Reed in 1997. In this paper, we study the frugal chromatic number of planar graphs, planar graphs with large girth, and outerplanar graphs, and relate this parameter with several well-studied colourings, such as colouring of the square, cyclic colouring, and $L(p,q)$-labelling. We also study frugal edge-colourings of multigraphs.",
+  "attrs": {
+   "year": 2007,
+   "month": 5,
+   "primary": "cs.DM",
+   "categories": [
+    "cs.DM",
+    "cs.NI"
+   ]
+  }
+ },
+ {
+  "id": "0705.0492",
+  "title": "Colors Of Graphite On Silicon Dioxide",
+  "text": "Monoatomic layers of graphite can be electrically contacted and used as building blocks for new promising devices. These experiment are today possible thanks to the fact that very thin graphite can be identified on a dielectric substrate using a simple optical microscope. We investigate the mechanism behind the strong visibility of graphite and we discuss the importance of the substrate and of the microcope objective used for the imaging.",
+  "attrs": {
+   "year": 2007,
+   "month": 5,
+   "primary": "cond-mat.mes-hall",
+   "categories": [
+    "cond-mat.mes-hall",
+    "cond-mat.mtrl-sci"
+   ]
+  }
+ },
+ {
+  "id": "0705.3533",
+  "title": "Holographic Construction of Technicolor Theory",
+  "text": "We construct a dual description of technicolor theory based on the D4/D8 brane configuration. A strongly-coupled technicolor theory is identified as the effective theory on D-branes, and from the gauge/gravity correspondence, we explore the weakly-coupled holographic description of dynamical electroweak symmetry breaking. It is found from the D-brane probe action that the masses of W and Z bosons are given by the decay constant of technipion, and the technimesons become hierarchically heavy. Moreover, the couplings of heavier modes to standard model fermions are rather suppressed. The oblique correction parameters are also evaluated and found to be small except for the S parameter, which can be reduced by modifying the model. The fermion fields are introduced at the intersections of D-branes and their masses are generated via massive gauge bosons from open strings stretching between D-branes.",
+  "attrs": {
+   "year": 2007,
+   "month": 5,
+   "primary": "hep-ph",
+   "categories": [
+    "hep-ph",
+    "hep-th"
+   ]
+  }
+ },
+ {
+  "id": "0706.1526",
+  "title": "On Colorings of Squares of Outerplanar Graphs",
+  "text": "We study vertex colorings of the square $G^2$ of an outerplanar graph $G$. We find the optimal bound of the inductiveness, chromatic number and the clique number of $G^2$ as a function of the maximum degree $\\Delta$ of $G$ for all $\\Delta\\in \\nats$. As a bonus, we obtain the optimal bound of the choosability (or the list-chromatic number) of $G^2$ when $\\Delta \\geq 7$. In the case of chordal outerplanar graphs, we classify exactly which graphs have parameters exceeding the absolute minimum.",
+  "attrs": {
+   "year": 2007,
+   "month": 6,
+   "primary": "math.CO",
+   "categories": [
+    "math.CO"
+   ]
+  }
+ },
+ {
+  "id": "0706.1530",
+  "title": "Randomly coloring planar graphs with fewer colors than the maximum degree",
+  "text": "We study Markov chains for randomly sampling $k$-colorings of a graph with maximum degree $\\Delta$. Our main result is a polynomial upper bound on the mixing time of the single-site update chain known as the Glauber dynamics for planar graphs when $k=\\Omega(\\Delta/\\log{\\Delta})$. Our results can be partially extended to the more general case where the maximum eigenvalue of the adjacency matrix of the graph is at most $\\Delta^{1-\\eps}$, for fixed $\\eps > 0$. The main challenge when $k \\le \\Delta + 1$ is the possibility of \"frozen\" vertices, that is, vertices for which only one color is possible, conditioned on the colors of its neighbors. Indeed, when $\\Delta = O(1)$, even a typical coloring can have a constant fraction of the vertices frozen. Our proofs rely on recent advances in techniques for bounding mixing time using \"local uniformity\" properties.",
+  "attrs": {
+   "year": 2007,
+   "month": 6,
+   "primary": "math.PR",
+   "categories": [
+    "math.PR",
+    "math.CO"
+   ]
+  }
+ }
+]

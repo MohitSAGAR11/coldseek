@@ -1,6 +1,9 @@
 //! Backoff, timeouts and single-object reads shared by the log and the manifest.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{
+    Arc, Mutex, PoisonError,
+    atomic::{AtomicU64, Ordering::Relaxed},
+};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -10,6 +13,7 @@ use rand::{Rng, SeedableRng, rngs::StdRng};
 use tokio::time::{sleep, timeout};
 
 /// Clones share one jitter source, so a seeded run draws the same delays again.
+/// They also share the request count.
 #[derive(Clone)]
 pub(crate) struct Retry {
     pub max_attempts: u32,
@@ -17,6 +21,7 @@ pub(crate) struct Retry {
     pub base: Duration,
     pub cap: Duration,
     jitter: Arc<Mutex<StdRng>>,
+    requests: Arc<AtomicU64>,
 }
 
 pub(crate) struct Object {
@@ -35,7 +40,19 @@ pub(crate) struct Failure {
 impl Retry {
     pub fn new(max_attempts: u32, timeout: Duration, base: Duration, seed: u64) -> Self {
         let jitter = Arc::new(Mutex::new(StdRng::seed_from_u64(seed)));
-        Self { max_attempts: max_attempts.max(1), timeout, base, cap: Duration::from_secs(5), jitter }
+        Self {
+            max_attempts: max_attempts.max(1),
+            timeout,
+            base,
+            cap: Duration::from_secs(5),
+            jitter,
+            requests: Arc::default(),
+        }
+    }
+
+    /// Requests sent so far, repeats included.
+    pub fn requests(&self) -> u64 {
+        self.requests.load(Relaxed)
     }
 
     /// Exponential backoff. The jitter keeps writers that failed together from
@@ -92,6 +109,7 @@ impl Retry {
     }
 
     async fn limit<T>(&self, request: impl Future<Output = object_store::Result<T>>) -> Result<T, Failure> {
+        self.requests.fetch_add(1, Relaxed);
         let error = match timeout(self.timeout, request).await {
             Ok(Ok(value)) => return Ok(value),
             Ok(Err(error)) => error,

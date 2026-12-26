@@ -6,7 +6,7 @@ use std::sync::{
 };
 
 use coldseek_core::{Document, Error, Manifest, Result, WalOp, keys::Namespace, wal::WalEntry};
-use coldseek_storage::{BlockCache, ManifestStore, WalReader, WalWriter};
+use coldseek_storage::{BlockCache, ManifestStore, ManifestVersion, TracedReader, WalReader, WalWriter};
 use object_store::ObjectStore;
 use tokio::sync::{Mutex, OnceCell};
 
@@ -26,7 +26,27 @@ pub fn replaced(e: Error) -> Error {
 
 struct Refreshed {
     started: u64,
-    snapshot: Arc<Snapshot>,
+    latest: Latest,
+}
+
+/// A current view, and how many dependent storage steps it took to get it.
+#[derive(Clone)]
+pub struct Latest {
+    pub snapshot: Arc<Snapshot>,
+    pub steps: u32,
+}
+
+/// What the manifest and the log say now.
+enum Check {
+    Unchanged(Latest),
+    Changed(Box<Checked>),
+}
+
+struct Checked {
+    manifest: Manifest,
+    version: ManifestVersion,
+    entries: Vec<Arc<WalEntry>>,
+    steps: u32,
 }
 
 pub struct NamespaceState {
@@ -72,26 +92,41 @@ impl NamespaceState {
         self.current.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Whether this namespace was ever seen in storage.
+    pub fn exists(&self) -> bool {
+        self.cached().is_some() || self.writer.initialized()
+    }
+
+    /// The current view, for callers that don't report a trace.
+    pub async fn latest(&self) -> Result<Arc<Snapshot>> {
+        Ok(self.refresh(self.ticket(), &self.cache.reader(true)).await?.snapshot)
+    }
+
     /// A view containing every write acknowledged before `arrived` was issued.
     ///
     /// Concurrent callers share one refresh, but only one that STARTED after they
     /// arrived. One already running may have read the log before their write.
-    pub async fn refresh(&self, arrived: u64) -> Result<Arc<Snapshot>> {
+    ///
+    /// Records its reads through `trace`, as `freshness` in trip 1 and `open` in
+    /// trip 2.
+    pub async fn refresh(&self, arrived: u64, trace: &TracedReader) -> Result<Latest> {
+        let since = trace.elapsed();
         let mut last = self.refreshing.lock().await;
         if let Some(r) = last.as_ref().filter(|r| r.started > arrived) {
-            return Ok(r.snapshot.clone());
+            trace.stage(1, "freshness").record(&self.ns.manifest(), 0, since);
+            return Ok(r.latest.clone());
         }
         let started = self.ticket();
-        let snapshot = self.load(self.cached()).await?;
-        *last = Some(Refreshed { started, snapshot: snapshot.clone() });
-        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Some(snapshot.clone());
-        Ok(snapshot)
+        let latest = self.load(self.cached(), trace).await?;
+        *last = Some(Refreshed { started, latest: latest.clone() });
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Some(latest.snapshot.clone());
+        Ok(latest)
     }
 
-    async fn load(&self, mut prev: Option<Arc<Snapshot>>) -> Result<Arc<Snapshot>> {
+    async fn load(&self, mut prev: Option<Arc<Snapshot>>, trace: &TracedReader) -> Result<Latest> {
         let mut last_error = Error::Conflict("namespace kept changing while loading".into());
         for _ in 0..RELOADS {
-            match self.try_load(prev.as_ref()).await {
+            match self.try_load(prev.as_ref(), trace).await {
                 Ok(s) => return Ok(s),
                 // The log was trimmed, or a merged segment deleted, under us. The
                 // current manifest no longer depends on what went missing.
@@ -105,7 +140,25 @@ impl NamespaceState {
         Err(last_error)
     }
 
-    async fn try_load(&self, prev: Option<&Arc<Snapshot>>) -> Result<Arc<Snapshot>> {
+    async fn try_load(&self, prev: Option<&Arc<Snapshot>>, trace: &TracedReader) -> Result<Latest> {
+        let (since, before) = (trace.elapsed(), self.wal.requests());
+        let checked = self.check(prev).await;
+        // Refreshes take turns, so every request since `before` is this one's.
+        let requests = (self.wal.requests() - before) as u32;
+        trace.stage(1, "freshness").record(&self.ns.manifest(), requests, since);
+        let Checked { manifest, version, entries, steps } = match checked? {
+            Check::Unchanged(latest) => return Ok(latest),
+            Check::Changed(changed) => *changed,
+        };
+        // Hot regions live inside the open segment, so they skip the block cache.
+        let open = trace.uncached().stage(2, "open");
+        let next =
+            Snapshot::assemble(&open, manifest, version, entries, prev.map(Arc::as_ref)).await.map_err(replaced)?;
+        let opened = open.reads().iter().any(|r| r.stage == "open");
+        Ok(Latest { snapshot: Arc::new(next), steps: steps + u32::from(opened) })
+    }
+
+    async fn check(&self, prev: Option<&Arc<Snapshot>>) -> Result<Check> {
         // Reading the log from where we left off, alongside the manifest, keeps
         // the common "nothing changed" check to one step.
         let ahead = async {
@@ -114,27 +167,29 @@ impl NamespaceState {
                 None => Ok(None),
             }
         };
-        let (found, ahead) = futures::try_join!(self.manifests.load(), ahead)?;
+        let (found, ahead) = futures::try_join!(self.wal.manifests().load(), ahead)?;
         let (manifest, version) = found.ok_or_else(|| Error::NotFound(format!("namespace {}", self.ns.as_str())))?;
         if manifest.format != Manifest::FORMAT {
             return Err(Error::corrupt(format!("unsupported manifest format {}", manifest.format)));
         }
 
+        // Without a previous view, the manifest had to come before the log.
+        let mut steps = ahead.as_ref().map_or(1, |new| WalReader::steps(new.len()));
         let entries = match (prev, ahead) {
             (Some(p), Some(new)) if p.last_seq() + new.len() as u64 >= manifest.wal_indexed => {
                 if new.is_empty() && p.manifest.epoch == manifest.epoch {
-                    return Ok(p.clone());
+                    return Ok(Check::Unchanged(Latest { snapshot: p.clone(), steps }));
                 }
                 let all = p.entries.iter().cloned().chain(new.into_iter().map(Arc::new));
                 all.filter(|e| e.seq > manifest.wal_indexed).collect()
             }
-            _ => self.wal.tail(manifest.wal_indexed).await?.into_iter().map(Arc::new).collect::<Vec<Arc<WalEntry>>>(),
+            _ => {
+                let tail = self.wal.tail(manifest.wal_indexed).await?;
+                steps += WalReader::steps(tail.len());
+                tail.into_iter().map(Arc::new).collect()
+            }
         };
-        // Hot regions live inside the open segment, so they skip the block cache.
-        let reader = self.cache.reader(true);
-        let next =
-            Snapshot::assemble(&reader, manifest, version, entries, prev.map(Arc::as_ref)).await.map_err(replaced)?;
-        Ok(Arc::new(next))
+        Ok(Check::Changed(Box::new(Checked { manifest, version, entries, steps })))
     }
 
     /// Creates the namespace on first write.

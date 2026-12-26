@@ -36,6 +36,28 @@ impl WalReader {
         Self { store, ns, manifests, retry: Retry::new(ATTEMPTS, TIMEOUT, BACKOFF, seed) }
     }
 
+    /// For loading the manifest that goes with this log. `requests` includes it.
+    pub fn manifests(&self) -> &ManifestStore {
+        &self.manifests
+    }
+
+    /// Requests sent so far for the log and the manifest, repeats included.
+    pub fn requests(&self) -> u64 {
+        self.retry.requests() + self.manifests.requests()
+    }
+
+    /// How many steps, each waiting for the one before, a `tail` that found this
+    /// many entries took: one per window, then the manifest.
+    pub fn steps(entries: usize) -> u32 {
+        let (mut covered, mut width, mut windows) = (0, FIRST_WINDOW, 0);
+        while covered <= entries as u64 {
+            covered += width;
+            width = (width * 2).min(MAX_WINDOW);
+            windows += 1;
+        }
+        windows + 1
+    }
+
     /// Every entry after `after`, in order, found by reading forward until a key
     /// is missing. Uses GETs, not LISTs, which cost ten times more on R2.
     ///

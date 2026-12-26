@@ -20,7 +20,6 @@ axum = "0.8.9"
 bytes = "1"
 crc32fast = "1.5"
 futures = "0.3"
-model2vec-rs = "0.6.1"
 moka = { version = "0.12", features = ["future"] }
 object_store = { version = "0.14.3", features = ["aws"] }
 proptest = "1.12"

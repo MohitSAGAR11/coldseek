@@ -60,10 +60,13 @@ pub struct SearchHit {
 }
 
 /// One call to storage. Entries sharing a `trip` ran concurrently.
+///
+/// The exception is `freshness`: one entry for a short chain of requests, which
+/// usually runs beside the search and so shares trip 1 with it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageRead {
     pub trip: u32,
-    /// Which part of the query asked: "codes", "postings", "rerank", "docs", ...
+    /// Which part of the query asked: "freshness", "open", "codes", "postings", "rerank", "docs", ...
     pub stage: String,
     pub key: String,
     pub requests: u32,
@@ -76,7 +79,8 @@ pub struct StorageRead {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QueryTrace {
     pub total_us: u64,
-    /// Storage round trips that missed the cache.
+    /// The longest chain of storage requests that each had to wait for the one
+    /// before. This decides latency, so it counts steps and not requests.
     pub round_trips: u32,
     pub bytes_fetched: u64,
     pub reads: Vec<StorageRead>,
