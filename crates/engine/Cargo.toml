@@ -19,6 +19,8 @@ bytes.workspace = true
 crc32fast.workspace = true
 futures.workspace = true
 object_store.workspace = true
+rand.workspace = true
+rmp-serde.workspace = true
 roaring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -26,4 +28,5 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+
 rand.workspace = true

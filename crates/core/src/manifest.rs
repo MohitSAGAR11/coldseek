@@ -19,8 +19,9 @@ pub struct SegmentMeta {
     pub text: FileRef,
     pub filters: FileRef,
     pub docs: FileRef,
-    /// Full-precision vectors, read only when segments are merged.
-    pub raw: FileRef,
+    /// Full-precision vectors, read only when segments are merged. Absent for
+    /// segments too large to ever be merged on the server.
+    pub raw: Option<FileRef>,
     /// Rows replaced or deleted since the segment was built.
     pub tombstones: Option<FileRef>,
 }

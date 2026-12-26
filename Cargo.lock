@@ -370,6 +370,7 @@ dependencies = [
  "futures",
  "object_store",
  "rand 0.9.5",
+ "rmp-serde",
  "roaring",
  "serde",
  "serde_json",

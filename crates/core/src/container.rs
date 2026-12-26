@@ -30,6 +30,7 @@ pub mod kind {
     pub const FILTERS: u8 = 3;
     pub const DOCS: u8 = 4;
     pub const RAW: u8 = 5;
+    pub const TOMBSTONES: u8 = 6;
 }
 
 #[derive(Debug, Clone)]
@@ -128,7 +129,7 @@ impl HotRegion {
             return Err(bad("table checksum mismatch"));
         }
         let mut sections = Vec::with_capacity(count);
-        for entry in bytes[HEADER..table_end].chunks_exact(ENTRY) {
+        for entry in bytes[HEADER..table_end].as_chunks::<ENTRY>().0 {
             let (offset, len) = (u64_at(entry, 8), u64_at(entry, 16));
             let end = offset.checked_add(len).ok_or_else(|| bad("section overflow"))?;
             let hot = u32_at(entry, 4) == 1;
