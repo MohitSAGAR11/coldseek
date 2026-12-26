@@ -39,7 +39,8 @@ impl Matrix {
 
 #[derive(Debug, Clone)]
 pub struct BuildParams {
-    /// `None` picks from the row count, near sqrt(rows).
+    /// `None` picks from the row count, near 2.5 * sqrt(rows). Splitting oversized
+    /// clusters can add a few more than asked for.
     pub clusters: Option<usize>,
     pub iterations: usize,
     pub seed: u64,
@@ -61,14 +62,19 @@ pub struct BuiltVectors {
 #[derive(Debug, Clone)]
 pub struct SearchParams {
     pub k: usize,
+    /// Clusters to read, not counting those a filter rules out. 0 counts as 1.
+    /// Filters call for more: see the table printed by tests/recall.rs.
     pub probes: usize,
-    /// Candidates kept from the code scan for int8 reranking, as a multiple of k.
+    /// Most candidates kept from the code scan for int8 reranking, as a multiple of
+    /// k. 0 counts as 1. Rows that very likely miss the top k are dropped anyway.
     pub rerank: usize,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct VectorHits {
+    /// Fewer than k when the probed clusters hold fewer permitted rows.
     pub hits: Vec<ScoredRow>,
+    /// Codes scored.
     pub scanned: u64,
 }
 

@@ -11,9 +11,11 @@ use crate::rotation::Rotation;
 use crate::simd::dot_f32;
 use crate::{BuildParams, BuiltVectors, Matrix};
 
-/// Clusters per square root of the row count. Smaller clusters mean fewer wasted
-/// bytes per probe, and at 1M rows and 256 dims two still keeps the hot part near 2 MB.
-const CLUSTERS_PER_SQRT: f64 = 2.0;
+/// Clusters per square root of the row count. At 200k rows, 1.5 times the clusters
+/// read 30% fewer bytes at the same recall and number of probes, so this takes
+/// about what the memory budget allows: at 1M rows and 256 dimensions the hot part
+/// is 2.6 MB of the permitted 3 MB.
+const CLUSTERS_PER_SQRT: f64 = 2.5;
 /// How far a squared length may stray from 1, to allow for f32 rounding.
 const UNIT_TOLERANCE: f32 = 1e-2;
 
@@ -91,4 +93,17 @@ fn encode_cluster(vectors: &Matrix, rotation: &Rotation, cluster: &Cluster, firs
         factors.push(f);
     }
     (layout::write_code_block(&codes, &factors), records)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_million_rows_stay_within_the_memory_budget() {
+        // Splitting oversized clusters added up to 7% in the 200k and 1M runs.
+        let clusters = default_clusters(1_000_000) as f64 * 1.07;
+        let bytes_per_cluster = (256 * size_of::<f32>() + 8) as f64;
+        assert!(clusters * bytes_per_cluster < 3e6);
+    }
 }

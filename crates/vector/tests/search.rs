@@ -44,6 +44,18 @@ async fn search_makes_exactly_two_reads() {
 }
 
 #[tokio::test]
+async fn searches_can_run_on_a_multithreaded_server() {
+    fn assert_send<T: Send>(t: T) -> T {
+        t
+    }
+    let f = topics(300, 32).await;
+    let p = params(5, 2, 2);
+    let out = assert_send(f.index.search(&f.blobs, &f.blobs, f.vectors.row(0), &p, None)).await.unwrap();
+    assert_eq!(out.hits.len(), 5);
+    assert_send(VectorIndex::open(&f.blobs, &file_ref(&f.built))).await.unwrap();
+}
+
+#[tokio::test]
 async fn no_read_happens_when_nothing_is_permitted() {
     let f = topics(500, 32).await;
     let (codes, rerank) = (store(&f.built), store(&f.built));

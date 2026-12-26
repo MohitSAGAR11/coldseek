@@ -27,7 +27,9 @@ use crate::rotation::Rotation;
 use crate::simd::{dot_f32, weighted_hamming};
 
 /// Bits per dimension of the quantized query. The paper finds 4 enough for a query
-/// relative to its centroid. One more bit makes up for quantizing the whole query.
+/// relative to its centroid, but this quantizes the whole, longer query. At 256
+/// dimensions the error bound below then holds for 93.2% of estimates with 4 bits
+/// and 94.2% with 5, where theory promises 94.3%.
 const QUERY_BITS: usize = 5;
 const TOP_LEVEL: f32 = ((1 << QUERY_BITS) - 1) as f32;
 

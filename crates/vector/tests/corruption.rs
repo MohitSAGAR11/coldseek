@@ -2,7 +2,7 @@
 
 mod common;
 
-use coldseek_core::Error;
+use coldseek_core::{ContainerWriter, Error, FileRef, container::kind};
 use coldseek_vector::{BuildParams, BuiltVectors, Matrix, SearchParams, build};
 use common::{Topics, file_ref, reopen};
 use proptest::prelude::*;
@@ -83,4 +83,33 @@ fn a_manifest_that_disagrees_with_the_file_is_reported() {
     reference.len -= 1;
     let (_, index) = runtime().block_on(reopen(built.file.bytes.to_vec(), &reference));
     assert!(matches!(index.err(), Some(Error::Corrupt(_))));
+}
+
+proptest! {
+    /// Checksums only catch damage. A file written by a buggy builder passes them.
+    #[test]
+    fn nonsense_with_valid_checksums_never_panics(
+        header in proptest::collection::vec(prop_oneof![0u32..4, any::<u32>()], 2..5),
+        table in proptest::collection::vec(prop_oneof![0u32..4, any::<u32>()], 0..6),
+        lens in proptest::array::uniform4(0usize..200),
+    ) {
+        let bytes = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let file = ContainerWriter::new(kind::VECTORS)
+            .hot(1, bytes(&header))
+            .hot(2, vec![1; lens[0] / 50 * 24])
+            .hot(3, vec![0; lens[1]])
+            .hot(4, bytes(&table))
+            .cold(5, vec![2; lens[2]])
+            .cold(6, vec![3; lens[3]])
+            .finish();
+        let reference = FileRef { key: common::KEY.into(), len: file.bytes.len() as u64, hot_len: file.hot_len };
+        runtime().block_on(async {
+            let (blobs, index) = reopen(file.bytes.to_vec(), &reference).await;
+            if let Ok(index) = index {
+                let dim = header[0] as usize;
+                let query = vec![1.0 / (dim.max(1) as f32).sqrt(); dim];
+                let _ = index.search(&blobs, &blobs, &query, &ALL, None).await;
+            }
+        });
+    }
 }

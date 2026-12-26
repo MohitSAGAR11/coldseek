@@ -37,8 +37,9 @@ pub fn dot_i8(a: &[i8], b: &[i16]) -> i32 {
 
 /// For every `code_len` bytes of `codes`: the sum over j of
 /// `2^j * popcount(code ^ planes[j])`, with the planes laid end to end, lowest bit
-/// first. Takes many codes at once because a call per code costs more than the
-/// work itself. Panics unless codes are whole and there are 1..=MAX_PLANES whole planes.
+/// first. Takes many codes at once so that choosing a kernel and preparing the
+/// planes happens once per cluster. Panics unless codes are whole and there are
+/// 1..=MAX_PLANES whole planes.
 pub fn weighted_hamming(codes: &[u8], code_len: usize, planes: &[u8]) -> Vec<u32> {
     let count = planes.len().checked_div(code_len).unwrap_or(0);
     assert!((1..=MAX_PLANES).contains(&count) && planes.len() == count * code_len, "bad bit planes");

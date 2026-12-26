@@ -19,7 +19,11 @@ use roaring::RoaringBitmap;
 
 const DIM: usize = 256;
 const K: usize = 10;
-const ROWS_PER_TOPIC: usize = 200;
+/// With 200 rows per topic there are fewer topics than clusters, so k-means can
+/// find each one. With 50 there are more, every cluster mixes several, and the
+/// neighbours of a query are spread out. Real text should fall between the two.
+const EASY: usize = 200;
+const HARD: usize = 50;
 
 struct Setup {
     fixture: Fixture,
@@ -27,11 +31,11 @@ struct Setup {
 }
 
 impl Setup {
-    async fn new(rows: usize, queries: usize, params: &BuildParams) -> Self {
+    async fn new(rows: usize, rows_per_topic: usize, queries: usize) -> Self {
         common::limit_threads();
-        let topics = Topics::new(rows / ROWS_PER_TOPIC, DIM, 11);
+        let topics = Topics::new(rows / rows_per_topic, DIM, 11);
         let queries = topics.sample(queries, 13);
-        Self { fixture: Fixture::new(topics.sample(rows, 12), params).await, queries }
+        Self { fixture: Fixture::new(topics.sample(rows, 12), &BuildParams::default()).await, queries }
     }
 
     fn truth(&self, allow: Option<&RoaringBitmap>) -> Vec<Vec<ScoredRow>> {
@@ -76,30 +80,36 @@ fn print_row(label: &str, m: &Measured) {
     );
 }
 
-fn one_percent(rows: u32) -> RoaringBitmap {
-    (0..rows).filter(|r| r.wrapping_mul(2_654_435_761) >> 16 & 0xffff < 655).collect()
+/// A scattered `percent` of the rows, unrelated to their vectors.
+fn permitted(rows: u32, percent: u32) -> RoaringBitmap {
+    (0..rows).filter(|r| (r.wrapping_mul(2_654_435_761) >> 16) * 100 < percent << 16).collect()
 }
 
 const DEFAULTS: SearchParams = SearchParams { k: K, probes: 32, rerank: 10 };
 
 #[tokio::test]
 async fn recall_at_ten_is_high_with_and_without_a_filter() {
-    let s = Setup::new(20_000, 200, &BuildParams::default()).await;
-    let plain = measure(&s, &s.truth(None), &DEFAULTS, None).await;
-    print_row("20k, probes 32", &plain);
+    for (name, rows_per_topic) in [("easy", EASY), ("hard", HARD)] {
+        let s = Setup::new(20_000, rows_per_topic, 200).await;
+        let plain = measure(&s, &s.truth(None), &DEFAULTS, None).await;
+        print_row(&format!("20k {name}, probes 32"), &plain);
+        assert!(plain.recall >= 0.95, "{name}: {plain:?}");
 
-    let allow = one_percent(20_000);
-    let filtered = measure(&s, &s.truth(Some(&allow)), &DEFAULTS, Some(&allow)).await;
-    print_row(&format!("20k, {} rows permitted", allow.len()), &filtered);
-
-    assert!(plain.recall >= 0.95, "{plain:?}");
-    assert!(filtered.recall >= 0.90, "{filtered:?}");
+        // Neighbours that pass a filter are farther away, so more clusters must be probed.
+        let allow = permitted(20_000, 1);
+        let truth = s.truth(Some(&allow));
+        print_row(&format!("20k {name}, 1% filter, 32"), &measure(&s, &truth, &DEFAULTS, Some(&allow)).await);
+        let wider = SearchParams { probes: 64, ..DEFAULTS };
+        let filtered = measure(&s, &truth, &wider, Some(&allow)).await;
+        print_row(&format!("20k {name}, 1% filter, 64"), &filtered);
+        assert!(filtered.recall >= 0.90, "{name}: {filtered:?}");
+    }
 }
 
 /// Recall lost to int8 rounding alone, with every row read and reranked.
 #[tokio::test]
 async fn int8_reranking_barely_limits_recall() {
-    let s = Setup::new(10_000, 100, &BuildParams::default()).await;
+    let s = Setup::new(10_000, EASY, 100).await;
     let everything = SearchParams { k: K, probes: usize::MAX, rerank: usize::MAX };
     let ceiling = measure(&s, &s.truth(None), &everything, None).await;
     print_row("10k, everything reranked", &ceiling);
@@ -157,12 +167,18 @@ async fn print_requests(s: &Setup) {
 #[tokio::test]
 #[ignore = "slow: 200k rows, run in release mode"]
 async fn sweep_200k() {
-    let rows = 200_000;
+    for (name, rows_per_topic) in [("easy", EASY), ("hard", HARD)] {
+        println!("\n200k rows x {DIM}, {name}: {rows_per_topic} rows per topic");
+        sweep(200_000, rows_per_topic).await;
+    }
+}
+
+async fn sweep(rows: usize, rows_per_topic: usize) {
     let start = Instant::now();
-    let s = Setup::new(rows, 300, &BuildParams::default()).await;
+    let s = Setup::new(rows, rows_per_topic, 300).await;
     let f = &s.fixture;
     println!(
-        "{rows} rows x {DIM}: build {:.1} s, {} centroids, file {:.1} MB, hot {:.2} MB, in memory {:.2} MB",
+        "build {:.1} s, {} centroids, file {:.1} MB, hot {:.2} MB, in memory {:.2} MB",
         start.elapsed().as_secs_f64(),
         f.index.clusters(),
         f.built.file.bytes.len() as f64 / 1e6,
@@ -174,26 +190,24 @@ async fn sweep_200k() {
     println!("brute force: {:.0} us per query on one thread", start.elapsed().as_secs_f64() * 1e6);
 
     let truth = s.truth(None);
-    for probes in [4, 8, 16, 32, 64, 128] {
-        print_row(&format!("probes {probes}"), &measure(&s, &truth, &SearchParams { probes, ..DEFAULTS }, None).await);
+    for probes in [8, 16, 32, 64, 128] {
+        let p = SearchParams { probes, ..DEFAULTS };
+        print_row(&format!("probes {probes}"), &measure(&s, &truth, &p, None).await);
     }
-    for rerank in [2, 5, 20, 40] {
-        print_row(
-            &format!("probes 32, rerank {rerank}"),
-            &measure(&s, &truth, &SearchParams { rerank, ..DEFAULTS }, None).await,
-        );
+    for rerank in [2, 5, 20] {
+        let p = SearchParams { rerank, ..DEFAULTS };
+        print_row(&format!("probes 32, rerank {rerank}"), &measure(&s, &truth, &p, None).await);
     }
-    let all = SearchParams { k: K, probes: usize::MAX, rerank: 10 };
-    print_row("every cluster, rerank 10", &measure(&s, &truth, &all, None).await);
-    let ceiling = SearchParams { rerank: 1000, ..all };
-    print_row("every cluster, rerank 1000", &measure(&s, &truth, &ceiling, None).await);
-
+    let everything = SearchParams { k: K, probes: usize::MAX, rerank: 1000 };
+    print_row("every cluster, rerank 1000", &measure(&s, &truth, &everything, None).await);
     print_requests(&s).await;
 
-    let allow = one_percent(rows as u32);
-    let truth = s.truth(Some(&allow));
-    for probes in [16, 32, 64, 128] {
-        let p = SearchParams { probes, ..DEFAULTS };
-        print_row(&format!("1% filter, probes {probes}"), &measure(&s, &truth, &p, Some(&allow)).await);
+    for percent in [10, 1] {
+        let allow = permitted(rows as u32, percent);
+        let truth = s.truth(Some(&allow));
+        for probes in [32, 64, 128, 256] {
+            let p = SearchParams { probes, ..DEFAULTS };
+            print_row(&format!("{percent}% filter, probes {probes}"), &measure(&s, &truth, &p, Some(&allow)).await);
+        }
     }
 }

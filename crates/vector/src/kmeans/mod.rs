@@ -15,7 +15,7 @@ use rayon::prelude::*;
 use crate::Matrix;
 use crate::simd::dot_f32;
 
-/// Training rows per cluster. More barely moves the centroids and costs time.
+/// Training rows per cluster, so that training time does not grow with the input.
 const TRAIN_ROWS_PER_CLUSTER: usize = 128;
 /// Seeding visits its rows once per cluster, so it gets a smaller sample.
 const SEED_ROWS_PER_CLUSTER: usize = 16;
