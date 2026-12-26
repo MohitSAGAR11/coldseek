@@ -40,9 +40,11 @@ async fn a_file_deleted_under_a_reader_does_not_make_its_documents_missing() {
     busy.compact(&ns).await.unwrap();
 
     let replace_segments = async {
-        for i in 1.. {
-            busy.upsert(&ns, vec![doc(i % 3 + 1)]).await.unwrap();
-            busy.compact(&ns).await.unwrap();
+        loop {
+            for i in 1..=3 {
+                busy.upsert(&ns, vec![doc(i)]).await.unwrap();
+                busy.compact(&ns).await.unwrap();
+            }
         }
     };
     let read_from_new_servers = async {
@@ -56,7 +58,7 @@ async fn a_file_deleted_under_a_reader_does_not_make_its_documents_missing() {
         }
     };
     tokio::select! {
-        () = replace_segments => unreachable!("runs for ever"),
         () = read_from_new_servers => {}
+        () = replace_segments => {}
     }
 }

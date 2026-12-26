@@ -94,7 +94,7 @@ fn random_history(rng: &mut StdRng) -> History {
 #[test]
 fn it_agrees_with_trying_every_order() {
     let (mut rng, mut verdicts) = (StdRng::seed_from_u64(1), [0; 2]);
-    for round in 0..20_000 {
+    for round in 0..40_000 {
         let history = random_history(&mut rng);
         let ops: Vec<&Op> = history.ops.iter().filter(|op| op.is_certain() || op.is_write()).collect();
         let expected = explained(&ops, &State::new());
