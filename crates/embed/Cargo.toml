@@ -11,4 +11,11 @@ workspace = true
 
 [dependencies]
 coldseek-core.workspace = true
-model2vec-rs.workspace = true
+# `local-only` compiles the Hugging Face download code out, so a wrong path is an
+# error and never a surprise network request.
+model2vec-rs = { version = "0.6.1", default-features = false, features = ["onig", "local-only"] }
+
+[dev-dependencies]
+safetensors = "0.5"
+serde_json.workspace = true
+tempfile = "3"

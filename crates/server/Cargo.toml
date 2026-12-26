@@ -13,11 +13,21 @@ workspace = true
 coldseek-core.workspace = true
 coldseek-embed.workspace = true
 coldseek-engine.workspace = true
-async-trait.workspace = true
+coldseek-storage.workspace = true
 axum.workspace = true
-object_store.workspace = true
+prometheus-client = "0.26"
+rmcp = { version = "3.17.0", default-features = false, features = ["macros", "server", "transport-streamable-http-server"] }
 serde.workspace = true
 serde_json.workspace = true
+subtle = "2.6"
+thiserror.workspace = true
 tokio.workspace = true
+tower-http = { version = "0.6.11", features = ["catch-panic", "cors"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tokio-stream = "0.1"
+tower = { version = "0.5", features = ["util"] }

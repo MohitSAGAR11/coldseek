@@ -1,0 +1,10 @@
+# Nothing gets in unless it is listed, so data, .git, .env and target stay out.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates
+!scripts/fetch-model.sh
+**/target
+**/.env*
+**/*.log

@@ -1,0 +1,41 @@
+# Render Blueprint for the public demo: 512 MB of memory, a tenth of a CPU, and a
+# disk that is wiped on every restart. Nothing here needs the disk.
+services:
+  - type: web
+    name: coldseek
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    autoDeployTrigger: checksPass
+    # Free build minutes are limited, so only changes to the server rebuild it.
+    buildFilter:
+      paths:
+        - Cargo.toml
+        - Cargo.lock
+        - Dockerfile
+        - .dockerignore
+        - rust-toolchain.toml
+        - crates/**
+        - scripts/fetch-model.sh
+    envVars:
+      - key: COLDSEEK_STORE
+        value: s3
+      - key: COLDSEEK_NAMESPACE
+        value: arxiv
+      - key: S3_REGION
+        value: auto
+      # Entered once in the Render dashboard, never stored in this file.
+      - key: S3_ENDPOINT
+        sync: false
+      - key: S3_BUCKET
+        sync: false
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+      # At least 16 bytes. Leave it empty to disable writes.
+      - key: COLDSEEK_ADMIN_TOKEN
+        sync: false
+      # The page's origin, such as https://example.github.io, with no final slash.
+      - key: COLDSEEK_CORS_ORIGIN
+        sync: false
