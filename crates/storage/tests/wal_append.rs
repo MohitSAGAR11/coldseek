@@ -255,6 +255,32 @@ async fn the_floor_is_read_after_the_put_not_before() {
     assert_eq!(ids(&tail(&store, 3).await.unwrap()), ["stale"]);
 }
 
+/// Why `WAL_RETENTION` exists. Here cleanup ignores it: our entry is stored, a
+/// newer delete of the same document is acknowledged, and both are indexed and
+/// removed before we look at the floor. Appending again brings the document back.
+/// Nothing the writer can see tells this apart from the stale writer above, so
+/// whoever raises the floor has to wait.
+#[tokio::test(start_paused = true)]
+async fn cleanup_that_ignores_the_retention_can_undo_a_newer_write() {
+    let store = ScriptStore::passing();
+    create_ns(&store).await;
+    let (slow, other) = (writer(&store).await, writer(&store).await);
+    store.set(|op, key, _| match op {
+        Op::Get if key.ends_with("manifest.json") => Act::Late(Duration::from_secs(5)),
+        _ => Act::Pass,
+    });
+    let upsert = tokio::spawn(async move { slow.append(vec![upsert("doc", "old")]).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    store.set(|_, _, _| Act::Pass);
+    assert_eq!(other.append(vec![op("doc")]).await.unwrap(), 2, "the newer delete is acknowledged");
+    index_and_delete(&store.inner, 2);
+
+    assert_eq!(upsert.await.unwrap().unwrap(), 3);
+    let after = tail(&store, 2).await.unwrap();
+    assert!(matches!(&after[0].ops[..], [WalOp::Upsert(doc)] if doc.id == "doc"), "the document came back");
+}
+
 /// Below the floor there are two possibilities: the entry landed on a deleted
 /// position, or it was indexed before we looked. After a long enough stall they
 /// can't be told apart, and appending again could undo a newer write.

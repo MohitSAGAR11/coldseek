@@ -1,13 +1,21 @@
 //! The assumptions the protocol makes about S3, checked against a real server.
 //!
+//! MinIO's community edition is archived and published as source only, so there is
+//! no container image to pull. This was written against the pinned version below,
+//! built with Go. MinIO is AGPL: use it as an external server, never commit it.
+//! It is a stand-in. The last check before a release is these tests against R2.
+//!
 //! ```text
-//! docker run -d --name coldseek-worker1-minio -p 127.0.0.1:19400:9000 --entrypoint sh \
-//!   -e MINIO_ROOT_USER=coldseek -e MINIO_ROOT_PASSWORD=coldseek-test minio/minio:latest \
-//!   -c "mkdir -p /data/coldseek && minio server /data"
-//! export COLDSEEK_STORE=s3 S3_ENDPOINT=http://127.0.0.1:19400 S3_BUCKET=coldseek S3_ALLOW_HTTP=true \
-//!   S3_REGION=us-east-1 S3_ACCESS_KEY_ID=coldseek S3_SECRET_ACCESS_KEY=coldseek-test
+//! export GOBIN="$PWD/target/minio/bin" GOFLAGS=-p=4 CGO_ENABLED=0
+//! go install github.com/minio/minio@v0.0.0-20260212201848-7aac2a2c5b7c
+//! mkdir -p target/minio/data/coldseek    # a directory here is a bucket
+//! export MINIO_ROOT_USER=coldseek MINIO_ROOT_PASSWORD=coldseek-test
+//! target/minio/bin/minio server target/minio/data \
+//!   --address 127.0.0.1:19400 --console-address 127.0.0.1:19401 &
+//!
+//! export COLDSEEK_STORE=s3 S3_ENDPOINT=http://127.0.0.1:19400 S3_BUCKET=coldseek S3_ALLOW_HTTP=true
+//! export S3_REGION=us-east-1 S3_ACCESS_KEY_ID=coldseek S3_SECRET_ACCESS_KEY=coldseek-test
 //! cargo test -p coldseek-storage --test minio -- --ignored
-//! docker rm -f coldseek-worker1-minio
 //! ```
 
 use std::sync::Arc;
@@ -33,7 +41,7 @@ fn op(id: String) -> WalOp {
 }
 
 #[tokio::test]
-#[ignore = "needs MinIO"]
+#[ignore = "needs a real S3 server, see the top of this file"]
 async fn only_one_of_many_conditional_writes_wins() {
     let (store, ns) = setup("conditional");
     let key = Path::from(ns.manifest());
@@ -64,7 +72,7 @@ async fn only_one_of_many_conditional_writes_wins() {
 
 /// Several writers, one of which loses replies, on one log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs MinIO"]
+#[ignore = "needs a real S3 server, see the top of this file"]
 async fn racing_writers_leave_no_gap_and_no_duplicate() {
     const WRITERS: usize = 6;
     const EACH: usize = 15;
@@ -98,7 +106,7 @@ async fn racing_writers_leave_no_gap_and_no_duplicate() {
 }
 
 #[tokio::test]
-#[ignore = "needs MinIO"]
+#[ignore = "needs a real S3 server, see the top of this file"]
 async fn a_stale_writer_and_a_stale_reader_notice_the_floor() {
     let (store, ns) = setup("stale");
     let manifests = ManifestStore::new(store.clone(), ns.clone());
@@ -121,7 +129,7 @@ async fn a_stale_writer_and_a_stale_reader_notice_the_floor() {
 }
 
 #[tokio::test]
-#[ignore = "needs MinIO"]
+#[ignore = "needs a real S3 server, see the top of this file"]
 async fn ranges_are_exact_or_an_error() {
     let (store, ns) = setup("ranges");
     let key = ns.segment_file("s", "f");
