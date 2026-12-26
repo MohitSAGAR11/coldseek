@@ -11,6 +11,7 @@ mod raw;
 mod search;
 mod segment;
 mod snapshot;
+mod tail_text;
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 

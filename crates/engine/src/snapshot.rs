@@ -12,8 +12,9 @@ use coldseek_core::{
 };
 use coldseek_storage::ManifestVersion;
 use roaring::RoaringBitmap;
+use tokio::sync::OnceCell;
 
-use crate::segment::OpenSegment;
+use crate::{segment::OpenSegment, tail_text::TailText};
 
 const ROWS: u32 = 1;
 
@@ -33,6 +34,7 @@ pub struct Snapshot {
     pub entries: Vec<Arc<WalEntry>>,
     /// Surviving upserts in the tail, as positions into `entries`.
     live: Vec<(usize, usize)>,
+    tail_text: OnceCell<TailText>,
     /// Progress of every writer once this tail is indexed.
     pub writers: Vec<WriterProgress>,
 }
@@ -62,18 +64,36 @@ impl Snapshot {
         let mut live: Vec<_> =
             latest.into_values().filter(|&(e, o)| matches!(entries[e].ops[o], WalOp::Upsert(_))).collect();
         live.sort_unstable();
-        Ok(Self { manifest, version, segments, entries, live, writers })
+        Ok(Self { manifest, version, segments, entries, live, tail_text: OnceCell::new(), writers })
     }
 
     pub fn last_seq(&self) -> u64 {
         self.entries.last().map_or(self.manifest.wal_indexed, |e| e.seq)
     }
 
+    /// Unindexed documents. A document's position here identifies it.
     pub fn tail_docs(&self) -> impl ExactSizeIterator<Item = &Document> {
-        self.live.iter().map(|&(e, o)| match &self.entries[e].ops[o] {
+        (0..self.live.len()).map(|i| self.tail_doc(i))
+    }
+
+    pub fn tail_doc(&self, position: usize) -> &Document {
+        let (e, o) = self.live[position];
+        match &self.entries[e].ops[o] {
             WalOp::Upsert(d) => d,
             WalOp::Delete(_) => unreachable!("`live` holds upserts only"),
-        })
+        }
+    }
+
+    /// `None` when there is nothing unindexed. Rows are positions in the tail.
+    pub async fn tail_text(&self) -> Result<Option<&TailText>> {
+        if self.live.is_empty() {
+            return Ok(None);
+        }
+        let build = || async {
+            let docs: Vec<_> = self.tail_docs().map(|d| (d.title.as_str(), d.text.as_str())).collect();
+            TailText::build(&docs).await
+        };
+        self.tail_text.get_or_try_init(build).await.map(Some)
     }
 
     pub fn documents(&self) -> u64 {
