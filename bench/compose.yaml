@@ -1,0 +1,40 @@
+# The systems `coldseek-bench compare` measures Coldseek against. The command
+# starts and removes these itself, one at a time.
+#
+# Images follow the newest release on purpose. The exact digest that ran is
+# recorded in the result file.
+services:
+  qdrant:
+    image: qdrant/qdrant:latest
+    ports:
+      - "127.0.0.1:${QDRANT_PORT:-16333}:6333"
+    volumes:
+      - qdrant:/qdrant/storage
+
+  postgres:
+    image: pgvector/pgvector:pg17
+    # pgvector's README asks for enough maintenance_work_mem to hold the index
+    # while it is built, and at least as much shared memory for a parallel build.
+    # shared_buffers is large enough to keep the index in memory.
+    shm_size: ${PG_SHM_SIZE:-3gb}
+    command:
+      - postgres
+      - -c
+      - shared_buffers=${PG_SHARED_BUFFERS:-2GB}
+      - -c
+      - maintenance_work_mem=${PG_MAINTENANCE_WORK_MEM:-2GB}
+      - -c
+      - max_parallel_maintenance_workers=7
+      - -c
+      - max_wal_size=8GB
+    environment:
+      # Reachable from this machine only, and removed after the run.
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports:
+      - "127.0.0.1:${PG_PORT:-15432}:5432"
+    volumes:
+      - postgres:/var/lib/postgresql/data
+
+volumes:
+  qdrant:
+  postgres:
