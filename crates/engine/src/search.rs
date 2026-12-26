@@ -178,20 +178,28 @@ async fn by_vector(
     trips_before: u32,
 ) -> Result<(Vec<(Key, f32)>, u64)> {
     let query = normalized(req.vector.as_deref().unwrap_or_default(), snap.manifest.dim as usize)?;
-    let params = SearchParams { k: depth, probes: req.probes.unwrap_or(cfg.default_probes), rerank: cfg.rerank };
     let codes = reader.stage(trips_before + 1, "codes");
     let rerank = reader.stage(trips_before + 2, "rerank");
-    let per_segment = try_join_all(
-        snap.segments
-            .iter()
-            .zip(allow)
-            .map(|(s, a)| s.open.vectors.search(&codes, &rerank, &query, &params, a.as_ref())),
-    )
+    let per_segment = try_join_all(snap.segments.iter().zip(allow).map(|(s, allow)| {
+        let probes = req.probes.unwrap_or_else(|| probes_for(cfg.default_probes, s.meta.rows, allow.as_ref()));
+        let params = SearchParams { k: depth, probes, rerank: cfg.rerank };
+        let (codes, rerank, query) = (&codes, &rerank, &query);
+        async move { s.open.vectors.search(codes, rerank, query, &params, allow.as_ref()).await }
+    }))
     .await?;
     let scanned = per_segment.iter().map(|h| h.scanned).sum();
     let in_tail = tail.iter().enumerate().map(|(i, d)| ((TAIL, i as u32), dot(&query, &d.vector)));
     let indexed = per_segment.iter().enumerate().flat_map(|(s, h)| tag(s, &h.hits));
     Ok((best(indexed.chain(in_tail).collect(), depth), scanned))
+}
+
+/// A filter spreads the best matches over more clusters, so fewer of them turn up
+/// in each one probed. Probing more makes up for it, up to a limit on bytes read.
+fn probes_for(base: usize, rows: u32, allow: Option<&RoaringBitmap>) -> usize {
+    const MOST: f64 = 4.0;
+    let Some(allow) = allow.filter(|a| !a.is_empty()) else { return base };
+    let scarcity = f64::from(rows) / allow.len() as f64;
+    (base as f64 * scarcity.cbrt().clamp(1.0, MOST)).round() as usize
 }
 
 async fn by_text(
@@ -272,4 +280,19 @@ fn keys(list: &[(Key, f32)]) -> Vec<Key> {
 
 fn ranks(list: &[(Key, f32)]) -> HashMap<Key, u32> {
     list.iter().enumerate().map(|(i, (k, _))| (*k, i as u32 + 1)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tighter_filters_probe_more_clusters_up_to_a_limit() {
+        let allow = |n: u32| (0..n).collect::<RoaringBitmap>();
+        let probes = |n: u32| probes_for(32, 1_000_000, Some(&allow(n)));
+        assert_eq!(probes_for(32, 1_000_000, None), 32);
+        assert_eq!(probes(1_000_000), 32);
+        assert!((60..80).contains(&probes(100_000)), "{}", probes(100_000));
+        assert_eq!((probes(10_000), probes(10), probes(0)), (128, 128, 32));
+    }
 }
