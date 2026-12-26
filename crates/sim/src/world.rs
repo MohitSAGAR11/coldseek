@@ -128,7 +128,7 @@ impl Cluster {
 
     pub async fn client(self: Arc<Self>, number: usize, seed: u64) {
         let mut rng = StdRng::seed_from_u64(seed);
-        for _ in 0..self.plan.ops_per_client {
+        for turn in 0..self.plan.ops_per_client {
             sleep(Duration::from_millis(rng.random_range(0..=self.plan.think_ms))).await;
             let server = loop {
                 match self.any_up(&mut rng) {
@@ -139,7 +139,8 @@ impl Cluster {
             if rng.random_bool(0.03) {
                 server.engine.drop_cache().await;
             }
-            let call = self.pick_call(&mut rng);
+            let load = number == 0 && turn == 0 && self.plan.bulk_load;
+            let call = if load { self.everything() } else { self.pick_call(&mut rng) };
             // Spread over many scales, to stop at every possible step.
             let patience = rng.random_bool(self.plan.give_up).then(|| 1 << rng.random_range(0..14));
             self.issue(number, &server, call, rng.random(), patience).await;
@@ -173,6 +174,10 @@ impl Cluster {
         Call::Read { how, keys: documents::scope(how, self.plan.keys, choice) }
     }
 
+    fn everything(&self) -> Call {
+        Call::Load((0..self.plan.keys).map(|k| (k, self.new_version())).collect())
+    }
+
     fn new_version(&self) -> Version {
         let mut last = locked(&self.versions);
         *last += 1;
@@ -199,10 +204,13 @@ impl Cluster {
     }
 }
 
-/// Two servers may always compact at once, and then one of them has to lose.
+/// Two servers may always compact at once, and then one of them has to lose. A
+/// bulk load loses to any earlier write.
 fn excusable(call: &Call, reply: &Reply) -> bool {
     match reply {
-        Reply::Failed(why) => why.starts_with("conflict") && *call == Call::Compact || is_missing(why),
+        Reply::Failed(why) => {
+            why.starts_with("conflict") && matches!(call, Call::Compact | Call::Load(_)) || is_missing(why)
+        }
         _ => true,
     }
 }
@@ -221,11 +229,10 @@ async fn perform(world: &World, engine: &Engine, call: &Call, seed: u64) -> Repl
             Reply::Written(ack.seq)
         })
     };
+    let build = |docs: &BTreeMap<_, _>| docs.iter().map(|(&k, &v)| documents::document(k, v)).collect();
     let outcome = match call {
-        Call::Upsert(docs) => {
-            let docs = docs.iter().map(|(&k, &v)| documents::document(k, v)).collect();
-            written(engine.upsert(ns, docs).await)
-        }
+        Call::Upsert(docs) => written(engine.upsert(ns, build(docs)).await),
+        Call::Load(docs) => engine.bulk_load(ns, build(docs)).await.map(|()| Reply::Loaded),
         Call::Delete(keys) => written(engine.delete(ns, keys.iter().map(|&k| documents::id(k)).collect()).await),
         Call::Read { how: Source::Get, keys } => {
             engine.get(ns, &documents::id(keys[0])).await.map(|doc| wellformed(world, get_reply(keys, doc)))

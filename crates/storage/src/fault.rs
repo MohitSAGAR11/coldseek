@@ -25,6 +25,10 @@ pub struct FaultPlan {
     /// 429 Too Many Requests.
     pub throttle: f64,
     pub max_latency_ms: u64,
+    /// The call takes up to `stall_ms` instead. A write may then land long after
+    /// its caller gave up on it.
+    pub stall: f64,
+    pub stall_ms: u64,
 }
 
 /// Every call draws its fate when it is made, so runs that make the same calls in
@@ -64,7 +68,8 @@ impl FaultStore {
         let mut hit = |p: f64| rng.random::<f64>() < p;
         let (throttled, fail_before, fail_after) =
             (hit(self.plan.throttle), hit(self.plan.fail_before), hit(self.plan.fail_after));
-        let latency = rng.random_range(0..=self.plan.max_latency_ms.saturating_mul(1_000));
+        let most_ms = if hit(self.plan.stall) { self.plan.stall_ms } else { self.plan.max_latency_ms };
+        let latency = rng.random_range(0..=most_ms.saturating_mul(1_000));
         let before = rng.random_range(0..=latency);
         Fate {
             before: Duration::from_micros(before),

@@ -12,6 +12,8 @@ pub type Version = u32;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Call {
     Upsert(BTreeMap<Key, Version>),
+    /// Works only on an empty collection, and bypasses the log.
+    Load(BTreeMap<Key, Version>),
     Delete(Vec<Key>),
     /// Reports on every key in `keys`: found with a version, or not there.
     Read {
@@ -37,6 +39,7 @@ pub enum Source {
 pub enum Reply {
     /// Acknowledged at this log position.
     Written(u64),
+    Loaded,
     Found(BTreeMap<Key, Version>),
     Counted(u64),
     Compacted(String),
@@ -62,14 +65,14 @@ pub struct Op {
 impl Op {
     /// The operation certainly took effect, before `returned`.
     pub fn is_certain(&self) -> bool {
-        matches!(self.reply, Some(Reply::Written(_) | Reply::Found(_) | Reply::Counted(_)))
+        matches!(self.reply, Some(Reply::Written(_) | Reply::Loaded | Reply::Found(_) | Reply::Counted(_)))
     }
     pub fn is_write(&self) -> bool {
-        matches!(self.call, Call::Upsert(_) | Call::Delete(_))
+        matches!(self.call, Call::Upsert(_) | Call::Load(_) | Call::Delete(_))
     }
     pub fn touches(&self, key: Key) -> bool {
         match &self.call {
-            Call::Upsert(docs) => docs.contains_key(&key),
+            Call::Upsert(docs) | Call::Load(docs) => docs.contains_key(&key),
             Call::Delete(keys) | Call::Read { keys, .. } => keys.contains(&key),
             Call::Count | Call::Compact => false,
         }
@@ -149,6 +152,7 @@ impl fmt::Display for Call {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Upsert(docs) => write!(f, "upsert {}", Docs(docs)),
+            Self::Load(docs) => write!(f, "bulk load {}", Docs(docs)),
             Self::Delete(keys) => write!(f, "delete [{}]", names(keys)),
             Self::Read { how, keys } => write!(f, "read by {how:?} [{}]", names(keys)),
             Self::Count => f.write_str("count"),
@@ -161,6 +165,7 @@ impl fmt::Display for Reply {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Written(seq) => write!(f, "acknowledged at {seq}"),
+            Self::Loaded => f.write_str("loaded"),
             Self::Found(docs) => write!(f, "found {}", Docs(docs)),
             Self::Counted(n) => write!(f, "{n} documents"),
             Self::Compacted(report) => write!(f, "{report}"),

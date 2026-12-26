@@ -1,0 +1,215 @@
+"""Shows that the simulator finds bugs, by putting some in.
+
+    python crates/sim/bugs.py [--seeds N] [--threads T] [name ...]
+
+Copies the workspace to target/bugs, and for each bug below changes the copy,
+builds the simulator, and runs seeds until one fails. Then does the same with
+--clients-only, which ignores the checks on the protocol between servers, to see
+if the bug can hurt a client. The real sources are never touched.
+
+A bug marked HARMLESS is expected to survive, for the reason given.
+"""
+
+import argparse
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+WORK = ROOT / "target" / "bugs"
+COPY = WORK / "src"
+
+COMMIT = "crates/storage/src/wal/commit.rs"
+READER = "crates/storage/src/wal/reader.rs"
+MANIFEST = "crates/storage/src/manifest_store.rs"
+COMPACT = "crates/engine/src/compact.rs"
+NAMESPACE = "crates/engine/src/namespace.rs"
+SNAPSHOT = "crates/engine/src/snapshot.rs"
+SEARCH = "crates/engine/src/search.rs"
+CORE = "crates/core/src/manifest.rs"
+
+NO_REFERENCE_CHECK = (COMPACT, "filter(|key| !in_use.contains(key))", "filter(|_| in_use.len() < usize::MAX)")
+NO_SWAP_SAFEGUARD = (MANIFEST, "ambiguous |= !is_refusal(&failure.error);", "ambiguous &= !is_refusal(&failure.error);")
+NO_REPEAT_CHECK = (SNAPSHOT, "is_some_and(|w| w.batch >= entry.id.batch)", "is_some_and(|_| false)")
+
+# name: (what it does, expected to survive because, [(file, old text, new text)])
+BUGS = {
+    "none": ("no bug at all", "nothing is wrong", []),
+    "ack-before-put": ("a write is acknowledged before it is stored", None, [
+        (COMMIT, """            let outcome = self.commit(ops).await.map_err(Arc::new);
+            for (reply, _room) in waiting {
+                // A caller that has gone away just doesn't hear the answer.
+                let _ = reply.send(outcome.as_ref().map(|seq| *seq).map_err(share));
+            }
+""", """            for (reply, _room) in waiting {
+                let _ = reply.send(Ok(self.next_seq));
+            }
+            let _ = self.commit(ops).await.map_err(|e| share(&Arc::new(e)));
+"""),
+    ]),
+    "no-floor-check": ("a writer doesn't notice that it wrote to a deleted position", None, [
+        (COMMIT, "if entry.seq >= manifest.wal_floor {", "if entry.seq >= manifest.wal_floor || entry.seq > 0 {"),
+    ]),
+    "floor-check-before-put": ("the floor is read before the PUT instead of after it", None, [
+        (COMMIT, "            let first_put = self.place(&mut entry).await?;\n", ""),
+        (COMMIT, "            if entry.seq >= manifest.wal_floor {",
+         "            let first_put = self.place(&mut entry).await?;\n            if entry.seq >= manifest.wal_floor {"),
+    ]),
+    "no-reader-floor-check": ("a reader takes a deleted position for the end of the log", None, [
+        (READER, "if first < manifest.wal_floor {", "if first < manifest.wal_floor && first == 0 {"),
+    ]),
+    "no-repeat-check": ("a batch that was stored twice is applied twice", None, [NO_REPEAT_CHECK]),
+    "one-writer-remembered": ("the manifest remembers the progress of only one writer", None, [
+        (CORE, "MAX_WRITERS: usize = 128", "MAX_WRITERS: usize = 1"),
+    ]),
+    "lost-reply-is-failure": ("after a PUT fails, the writer moves on without looking", None, [
+        (COMMIT, "            match self.retry.try_read(self.store.as_ref(), &key).await {",
+         "            if attempt == 0 {\n                return Ok(Claim::Taken);\n            }\n"
+         "            match self.retry.try_read(self.store.as_ref(), &key).await {"),
+    ]),
+    "own-entry-not-recognised": (
+        "a writer that finds its own entry stores it again",
+        "the copy is skipped by the repeat check", [
+            (COMMIT, "if WalEntry::decode(&object.bytes)?.id == entry.id =>",
+             "if WalEntry::decode(&object.bytes)?.id == entry.id && entry.seq == 0 =>"),
+        ]),
+    "own-entry-not-recognised-and-no-repeat-check": ("the same, without the repeat check", None, [
+        (COMMIT, "if WalEntry::decode(&object.bytes)?.id == entry.id =>",
+         "if WalEntry::decode(&object.bytes)?.id == entry.id && entry.seq == 0 =>"),
+        NO_REPEAT_CHECK,
+    ]),
+    "delete-log-before-floor": ("log entries are deleted before the new floor is published", None, [
+        (COMPACT, "    match state.manifests.swap(&next, &snap.version).await {",
+         "    let early = (snap.manifest.wal_floor..next.wal_floor).map(|seq| state.ns.wal(seq));\n"
+         "    objects::delete_all(&state.store, early).await;\n"
+         "    match state.manifests.swap(&next, &snap.version).await {"),
+    ]),
+    "delete-merged-before-swap": ("merged segments are deleted before the manifest stops naming them", None, [
+        (COMPACT, "    let now = state.env.now_ms();\n",
+         "    let now = state.env.now_ms();\n    objects::delete_all(&state.store, retired.clone()).await;\n"),
+    ]),
+    "no-reference-check": (
+        "files are deleted on Conflict without checking that nobody uses them",
+        "swap() reports Conflict only if our manifest was never live", [NO_REFERENCE_CHECK]),
+    "no-swap-safeguard": (
+        "swap() reports Conflict although our manifest may have been live",
+        "the reference check spares files in use", [NO_SWAP_SAFEGUARD]),
+    "no-swap-safeguard-and-no-reference-check": ("both of these", None, [NO_SWAP_SAFEGUARD, NO_REFERENCE_CHECK]),
+    "share-old-refresh": ("a caller shares a refresh that began before it arrived", None, [
+        (NAMESPACE, "        let started = self.ticket();\n        let snapshot = self.load(self.cached()).await?;\n",
+         "        let snapshot = self.load(self.cached()).await?;\n        let started = self.ticket();\n"),
+    ]),
+    "stale-search": ("a search returns the speculative result although something changed", None, [
+        (SEARCH, "if Arc::ptr_eq(&known, &latest) {", "if Arc::ptr_eq(&known, &latest) || known.last_seq() > 0 {"),
+    ]),
+    "tail-with-a-hole": ("a refresh keeps its place in the log although the index moved past it", None, [
+        (NAMESPACE, "if p.last_seq() + new.len() as u64 >= manifest.wal_indexed =>",
+         "if p.last_seq() + new.len() as u64 >= manifest.wal_indexed.min(1) =>"),
+    ]),
+    "merge-revives-dead-rows": ("merging copies replaced and deleted rows too", None, [
+        (COMPACT, "(rows - &s.dead).into_iter()", "(rows - &RoaringBitmap::new()).into_iter()"),
+    ]),
+    "tombstones-not-saved": ("rows that died since the last compaction are forgotten", None, [
+        (COMPACT, "if s.dead == *s.tombstones {", "if s.dead.len() >= s.tombstones.len() {"),
+    ]),
+    "blind-swap": ("the manifest is overwritten whatever its version", None, [
+        (MANIFEST, "payload.clone(), mode.clone().into())",
+         "payload.clone(), if matches!(mode, PutMode::Create) { mode.clone() } else { PutMode::Overwrite }.into())"),
+    ]),
+    "file-gone-is-not-found": ("a replaced file is reported as 'not found'", None, [
+        (NAMESPACE, "Error::NotFound(key) => Error::Conflict(",
+         "Error::NotFound(key) if key.is_empty() => Error::Conflict("),
+    ]),
+}
+
+
+def copy_sources():
+    COPY.mkdir(parents=True, exist_ok=True)
+    for name in ["Cargo.toml", "Cargo.lock"]:
+        write(COPY / name, (ROOT / name).read_bytes())
+    fresh = set()
+    for source in (ROOT / "crates").rglob("*"):
+        if source.is_file():
+            target = COPY / source.relative_to(ROOT)
+            fresh.add(target)
+            write(target, source.read_bytes())
+    for old in (COPY / "crates").rglob("*"):
+        if old.is_file() and old not in fresh:
+            old.unlink()
+
+
+def write(path, data):
+    """Leaves identical files alone, so that cargo rebuilds only what changed."""
+    if not path.exists() or path.read_bytes() != data:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+
+def put_in(changes):
+    for file, old, new in changes:
+        path = COPY / file
+        text = path.read_bytes().decode("utf-8").replace("\r\n", "\n")
+        if text.count(old) != 1:
+            sys.exit(f"{file}: expected this exactly once, found {text.count(old)} times:\n{old}")
+        path.write_bytes(text.replace(old, new).encode("utf-8"))
+
+
+def build():
+    command = ["cargo", "build", "--offline", "--quiet", "-p", "coldseek-sim", "--target-dir", str(WORK / "build")]
+    done = subprocess.run(command, cwd=COPY, capture_output=True, text=True, encoding="utf-8")
+    if done.returncode != 0:
+        sys.exit(done.stderr)
+    return next(p for p in [WORK / "build/debug/coldseek-sim.exe", WORK / "build/debug/coldseek-sim"] if p.exists())
+
+
+def first_failure(program, args, extra):
+    """The first failing seed and its reason, or None."""
+    command = [str(program), "--start", "0", "--seeds", str(args.seeds), "--threads", str(args.threads), *extra]
+    done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
+    if done.returncode == 0:
+        return None
+    if done.returncode != 1:
+        sys.exit(done.stdout + done.stderr)
+    lines = done.stdout.splitlines()
+    return int(re.search(r"seed (\d+)", lines[0]).group(1)), lines[1]
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--seeds", type=int, default=3000)
+    parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument("names", nargs="*")
+    args = parser.parse_args()
+    unknown = [n for n in args.names if n not in BUGS]
+    if unknown:
+        sys.exit(f"no such bug: {unknown}. There are: {', '.join(BUGS)}")
+    surprises = 0
+    for name in args.names or BUGS:
+        what, harmless, changes = BUGS[name]
+        started = time.time()
+        copy_sources()
+        put_in(changes)
+        program = build()
+        built = time.time()
+        found = first_failure(program, args, [])
+        by_clients = first_failure(program, args, ["--clients-only"])
+        surprises += (found is None) != (harmless is not None)
+        print(f"{name}: {what}")
+        print(f"    any check:    {describe(found, args.seeds)}")
+        print(f"    clients only: {describe(by_clients, args.seeds)}")
+        if harmless:
+            print(f"    expected to survive: {harmless}")
+        print(f"    built in {built - started:.0f} s, ran for {time.time() - built:.0f} s", flush=True)
+    copy_sources()
+    sys.exit(f"{surprises} not as expected" if surprises else 0)
+
+
+def describe(found, seeds):
+    return f"SURVIVED {seeds} seeds" if found is None else f"seed {found[0]}: {found[1][:150]}"
+
+
+if __name__ == "__main__":
+    main()

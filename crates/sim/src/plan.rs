@@ -19,6 +19,8 @@ pub struct Plan {
     pub clients: usize,
     pub ops_per_client: usize,
     pub keys: Key,
+    /// One client begins by loading every document at once.
+    pub bulk_load: bool,
     /// Longest pause between two operations of one client.
     pub think_ms: u64,
     /// Average time between crashes, and longest time a server stays down.
@@ -44,52 +46,58 @@ impl Plan {
         let calm = rng.random_bool(0.1);
         let crashes = !calm && rng.random_bool(0.7);
         let give_up = !calm && rng.random_bool(0.3);
-        let think_ms = pick(&mut rng, &[0, 20, 200, 2_000]);
-        let servers = (0..rng.random_range(2..=4)).map(|_| ServerPlan::new(&mut rng, calm)).collect();
+        // Everything is a multiple of how long a request takes. Independent times
+        // would mostly give servers that never finish anything, or never overlap.
+        let trip_ms = pick(&mut rng, &[1, 10, 100, 1_000]);
+        let servers = (0..rng.random_range(2..=4)).map(|_| ServerPlan::new(&mut rng, trip_ms, calm)).collect();
         Self {
             calm,
             servers,
             clients: rng.random_range(2..=5),
             ops_per_client: rng.random_range(8..=24),
             keys: rng.random_range(2..=MAX_KEYS as Key - 2),
-            think_ms,
-            crash_every_ms: crashes.then(|| pick(&mut rng, &[200, 1_000, 5_000, 30_000])),
-            down_ms: pick(&mut rng, &[10, 500, 10_000]),
+            bulk_load: rng.random_bool(0.2),
+            think_ms: trip_ms * pick(&mut rng, &[0, 1, 10, 50]),
+            crash_every_ms: crashes.then(|| trip_ms * pick(&mut rng, &[30, 150, 1_000])),
+            down_ms: trip_ms * pick(&mut rng, &[1, 20]),
             give_up: if give_up { 0.15 } else { 0.0 },
             writes: rng.random_range(0.3..0.8),
-            engine: engine(&mut rng, calm),
+            engine: engine(&mut rng, trip_ms, calm),
         }
     }
 }
 
 impl ServerPlan {
     /// Each server gets its own, so that a slow one competes with fast ones.
-    fn new(rng: &mut StdRng, calm: bool) -> Self {
+    fn new(rng: &mut StdRng, trip_ms: u64, calm: bool) -> Self {
         if calm {
-            let max_latency_ms = pick(rng, &[0, 10, 100]);
+            let max_latency_ms = trip_ms.min(100);
             return Self { faults: FaultPlan { max_latency_ms, ..FaultPlan::default() }, clock_skew_ms: 0 };
         }
         let mut chance = |most: f64| if rng.random_bool(0.4) { 0.0 } else { rng.random_range(0.0..most) };
-        let (fail_before, fail_after, throttle) = (chance(0.2), chance(0.3), chance(0.1));
-        let max_latency_ms = pick(rng, &[0, 10, 10, 100, 100, 1_000, 1_000, 10_000, 60_000, 400_000]);
+        let (fail_before, fail_after, throttle, stall) = (chance(0.2), chance(0.3), chance(0.1), chance(0.1));
+        let max_latency_ms = trip_ms * pick(rng, &[0, 1, 1, 1, 20]);
+        let stall_ms = trip_ms * pick(rng, &[20, 200, 2_000]);
         let skewed = rng.random_bool(0.15);
         let skew = 20 * MINUTE_MS as i64;
         Self {
-            faults: FaultPlan { seed: 0, fail_before, fail_after, throttle, max_latency_ms },
+            faults: FaultPlan { seed: 0, fail_before, fail_after, throttle, max_latency_ms, stall, stall_ms },
             clock_skew_ms: if skewed { rng.random_range(-skew..=skew) } else { 0 },
         }
     }
 }
 
 /// Small limits, so that merging, trimming and deleting happen all the time.
-fn engine(rng: &mut StdRng, calm: bool) -> EngineConfig {
+fn engine(rng: &mut StdRng, trip_ms: u64, calm: bool) -> EngineConfig {
+    let put_timeout_ms = if calm { 10_000 } else { trip_ms * pick(rng, &[2, 20, 2_000]) };
     let wal = WalConfig {
-        linger: Duration::from_millis(pick(rng, &[0, 5, 200])),
+        linger: Duration::from_millis(trip_ms * pick(rng, &[0, 1, 10])),
         max_batch_ops: pick(rng, &[1, 4, 1_000]),
-        put_timeout: Duration::from_millis(if calm { 10_000 } else { pick(rng, &[300, 2_000, 10_000, 600_000]) }),
+        put_timeout: Duration::from_millis(put_timeout_ms),
         max_attempts: pick(rng, &[2, 4, 8]),
         ..WalConfig::default()
     };
+    let grace_ms = pick(rng, &[0, 0, trip_ms * 5, MINUTE_MS, 15 * MINUTE_MS]);
     EngineConfig {
         dim: DIM,
         // Never evicts. Evictions depend on a randomly seeded hash, so they would
@@ -99,11 +107,7 @@ fn engine(rng: &mut StdRng, calm: bool) -> EngineConfig {
         compact_after: pick(rng, &[None, Some(1), Some(2), Some(5)]),
         merge_max_rows: pick(rng, &[2, 1_000, 1_000]),
         merge_fanin: rng.random_range(1..=4),
-        retire_grace: Duration::from_millis(if calm {
-            15 * MINUTE_MS
-        } else {
-            pick(rng, &[0, 0, 1_000, MINUTE_MS, 15 * MINUTE_MS])
-        }),
+        retire_grace: Duration::from_millis(if calm { 15 * MINUTE_MS } else { grace_ms }),
         // Without any slack a reader may lose the race against trimming for ever.
         wal_keep: if calm { 16 } else { pick(rng, &[0, 0, 1, 3, 64]) },
         ..EngineConfig::default()

@@ -53,7 +53,7 @@ pub fn check(history: &History) -> Verdict {
     let relevant = || history.ops.iter().filter(|op| op.is_certain() || op.is_write());
     let observed = observed(history);
     let seen = |op: &&Op| match &op.call {
-        Call::Upsert(docs) => op.is_certain() || docs.values().any(|v| observed.contains(v)),
+        Call::Upsert(docs) | Call::Load(docs) => op.is_certain() || docs.values().any(|v| observed.contains(v)),
         _ => true,
     };
     match solve(relevant().filter(seen).collect()) {
@@ -209,7 +209,7 @@ fn with(mut done: Done, i: usize) -> Done {
 
 fn apply(call: &Call, mut state: State) -> State {
     match call {
-        Call::Upsert(docs) => docs.iter().for_each(|(&k, &v)| state[k as usize] = v),
+        Call::Upsert(docs) | Call::Load(docs) => docs.iter().for_each(|(&k, &v)| state[k as usize] = v),
         Call::Delete(keys) => keys.iter().for_each(|&k| state[k as usize] = 0),
         Call::Read { .. } | Call::Count | Call::Compact => {}
     }
@@ -240,7 +240,7 @@ fn explain(history: &History, why: String) -> String {
 /// The part of an operation that concerns one document.
 fn project(op: &Op, key: Key) -> Option<Op> {
     let call = match &op.call {
-        Call::Upsert(docs) => Call::Upsert([(key, *docs.get(&key)?)].into()),
+        Call::Upsert(docs) | Call::Load(docs) => Call::Upsert([(key, *docs.get(&key)?)].into()),
         Call::Delete(keys) if keys.contains(&key) => Call::Delete(vec![key]),
         Call::Read { how, keys } if keys.contains(&key) && op.is_certain() => Call::Read { how: *how, keys: vec![key] },
         _ => return None,
