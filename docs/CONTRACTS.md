@@ -16,7 +16,11 @@ say so in your report and explain why, because other people are coding against i
 6. **Segment files are immutable.** The manifest is the only object ever replaced.
 7. **Checksums on everything.** Each independently read block carries a CRC, and
    corrupt bytes return `Error::Corrupt`. They never cause a panic or a wrong answer.
-8. **Same rows in every file.** Row `r` is the same document across a segment.
+8. **A batch is applied once.** A stalled writer may append the same `BatchId` twice.
+   The manifest records each writer's last indexed batch, and repeats are skipped.
+9. **`wal_floor` never decreases**, a namespace name is never deleted and reused, and
+   the bucket has no lifecycle rule that expires objects under `wal/`.
+10. **Same rows in every file.** Row `r` is the same document across a segment.
 
 ## Memory budget: 1M documents, 256 dims, 512 MB server
 

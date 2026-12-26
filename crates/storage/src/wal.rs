@@ -18,14 +18,16 @@ use tokio::time::Instant;
 use commit::Committer;
 pub use reader::WalReader;
 
-/// Whoever raises `wal_floor` must keep an entry readable for at least this long
-/// after it was written.
+/// How long an entry can be expected to stay readable after it was written.
 ///
 /// A writer that finds its entry below the floor has to append it again, in case
 /// it landed on a deleted position. If the entry had in fact been indexed, that
-/// second copy could undo a newer write to the same document. Within this time
-/// the second case is impossible. After it, the writer reports
-/// `Error::Uncertain` instead of guessing.
+/// second copy could undo a newer write to the same document. So whoever indexes
+/// the log must do one of two things: keep entries for at least this long, or
+/// skip repeats by `BatchId`. The engine skips repeats, which needs no clock.
+///
+/// The writer itself stops guessing after half this time and reports
+/// `Error::Uncertain`, which also covers a manifest that has forgotten it.
 pub const WAL_RETENTION: Duration = Duration::from_secs(600);
 
 const QUEUED_APPENDS: usize = 256;

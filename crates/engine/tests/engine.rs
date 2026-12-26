@@ -3,13 +3,14 @@
 use std::{sync::Arc, time::Duration};
 
 use coldseek_core::{
-    AttrValue, Attrs, Document, Error, Filter,
+    AttrValue, Attrs, Document, Error, Filter, WalOp,
     keys::Namespace,
     service::{Mode, SearchRequest, SearchService},
+    wal::{BatchId, WalEntry},
 };
 use coldseek_engine::{Engine, EngineConfig};
 use coldseek_storage::WalConfig;
-use object_store::{ObjectStore, memory::InMemory};
+use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory, path::Path};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
 const DIM: usize = 32;
@@ -246,4 +247,35 @@ async fn bad_requests_are_rejected_clearly() {
     assert!(matches!(e.search(&ns(), text("  ")).await, Err(Error::InvalidInput(_))));
     assert!(matches!(e.search(&ns(), near(vec![1.0; 3], 5)).await, Err(Error::InvalidInput(_))));
     assert!(matches!(e.bulk_load(&ns(), docs(0..2, 1)).await, Err(Error::Conflict(_))));
+}
+
+/// A writer stores a batch and stalls. Its document is indexed, then deleted by
+/// someone else. The writer wakes, thinks its entry was lost, and stores it again.
+#[tokio::test]
+async fn a_batch_stored_twice_cannot_bring_back_a_deleted_document() {
+    let entry = |writer, seq, op| WalEntry { id: BatchId { writer, batch: 0 }, seq, ops: vec![op] };
+    let upsert = || WalOp::Upsert(doc(1, 1).validated(DIM).unwrap());
+    for compact_before_repeat in [false, true] {
+        let (store, e) = setup();
+        e.bulk_load(&ns(), docs(100..110, 1)).await.unwrap();
+        let put = |entry: WalEntry| {
+            let store = store.clone();
+            async move { store.put(&Path::from(ns().wal(entry.seq)), entry.encode().unwrap().into()).await.unwrap() }
+        };
+        put(entry(7, 1, upsert())).await;
+        put(entry(8, 2, WalOp::Delete("doc-1".into()))).await;
+        if compact_before_repeat {
+            e.compact(&ns()).await.unwrap();
+        }
+        put(entry(7, 3, upsert())).await;
+
+        for stage in ["in the log", "indexed"] {
+            assert!(e.get(&ns(), "doc-1").await.unwrap().is_none(), "{compact_before_repeat} {stage}");
+            assert_eq!(e.stats(&ns()).await.unwrap().documents, 10, "{compact_before_repeat} {stage}");
+            e.compact(&ns()).await.unwrap();
+        }
+        let fresh = WalEntry { id: BatchId { writer: 7, batch: 1 }, seq: 4, ops: vec![upsert()] };
+        put(fresh).await;
+        assert!(e.get(&ns(), "doc-1").await.unwrap().is_some(), "a later batch from the same writer still counts");
+    }
 }

@@ -8,7 +8,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use coldseek_core::{
     BlobReader, BuiltFile, ContainerWriter, Document, Error, FileRef, HotRegion, Manifest, Result, SegmentMeta, WalOp,
-    container::kind, wal::WalEntry,
+    container::kind, manifest::WriterProgress, wal::WalEntry,
 };
 use coldseek_storage::ManifestVersion;
 use roaring::RoaringBitmap;
@@ -33,6 +33,8 @@ pub struct Snapshot {
     pub entries: Vec<Arc<WalEntry>>,
     /// Surviving upserts in the tail, as positions into `entries`.
     live: Vec<(usize, usize)>,
+    /// Progress of every writer once this tail is indexed.
+    pub writers: Vec<WriterProgress>,
 }
 
 impl Snapshot {
@@ -45,7 +47,7 @@ impl Snapshot {
         entries: Vec<Arc<WalEntry>>,
         prev: Option<&Self>,
     ) -> Result<Self> {
-        let latest = latest_ops(&entries);
+        let (writers, latest) = replay(&manifest.writers, &entries);
         let opened = futures::future::try_join_all(manifest.segments.iter().map(|meta| open_one(reader, meta, prev)));
         let segments = opened
             .await?
@@ -60,7 +62,7 @@ impl Snapshot {
         let mut live: Vec<_> =
             latest.into_values().filter(|&(e, o)| matches!(entries[e].ops[o], WalOp::Upsert(_))).collect();
         live.sort_unstable();
-        Ok(Self { manifest, version, segments, entries, live })
+        Ok(Self { manifest, version, segments, entries, live, writers })
     }
 
     pub fn last_seq(&self) -> u64 {
@@ -84,15 +86,28 @@ impl Snapshot {
     }
 }
 
-/// The last operation on each id wins.
-fn latest_ops(entries: &[Arc<WalEntry>]) -> HashMap<&str, (usize, usize)> {
+type LatestOps<'a> = HashMap<&'a str, (usize, usize)>;
+
+/// Applies the tail in order. The last operation on each id wins, and a batch
+/// that was already applied is skipped. A writer's batches are numbered upwards
+/// and stored in that order, so remembering the highest one is enough.
+fn replay<'a>(indexed: &[WriterProgress], entries: &'a [Arc<WalEntry>]) -> (Vec<WriterProgress>, LatestOps<'a>) {
+    let mut progress: HashMap<String, WriterProgress> = indexed.iter().map(|w| (w.writer.clone(), w.clone())).collect();
     let mut latest = HashMap::new();
     for (e, entry) in entries.iter().enumerate() {
+        let writer = format!("{:032x}", entry.id.writer);
+        if progress.get(&writer).is_some_and(|w| w.batch >= entry.id.batch) {
+            continue;
+        }
+        progress.insert(writer.clone(), WriterProgress { writer, batch: entry.id.batch, seq: entry.seq });
         for (o, op) in entry.ops.iter().enumerate() {
             latest.insert(op.id(), (e, o));
         }
     }
-    latest
+    let mut writers: Vec<_> = progress.into_values().collect();
+    writers.sort_unstable_by_key(|w| std::cmp::Reverse(w.seq));
+    writers.truncate(Manifest::MAX_WRITERS);
+    (writers, latest)
 }
 
 async fn open_one(

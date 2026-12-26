@@ -20,7 +20,8 @@ use crate::{
 };
 
 /// Entries kept behind the indexed point, so a writer that is merely slow is
-/// not mistaken for one that wrote to a deleted position.
+/// not mistaken for one that wrote to a deleted position. That mistake would be
+/// harmless, since repeated batches are skipped, but it costs another append.
 const WAL_KEEP: u64 = 64;
 /// Positions swept again below the old floor, in case an earlier cleanup died.
 const WAL_RESWEEP: u64 = 256;
@@ -161,6 +162,7 @@ async fn prepare(
         segments,
         wal_indexed,
         wal_floor: (wal_indexed + 1).saturating_sub(WAL_KEEP).max(snap.manifest.wal_floor),
+        writers: snap.writers.clone(),
         retired: waiting
             .into_iter()
             .chain(retired.into_iter().map(|key| Retired { key, retired_at_ms: now }))
