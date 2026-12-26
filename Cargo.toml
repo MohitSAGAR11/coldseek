@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/MohitSAGAR11/coldseek"
+
+[workspace.dependencies]
+coldseek-core = { path = "crates/core" }
+coldseek-storage = { path = "crates/storage" }
+coldseek-vector = { path = "crates/vector" }
+coldseek-text = { path = "crates/text" }
+coldseek-embed = { path = "crates/embed" }
+coldseek-engine = { path = "crates/engine" }
+async-trait = "0.1"
+axum = "0.8.9"
+bytes = "1"
+crc32fast = "1.5"
+futures = "0.3"
+model2vec-rs = "0.6.1"
+moka = { version = "0.12", features = ["future"] }
+object_store = { version = "0.14.3", features = ["aws"] }
+proptest = "1.12"
+rand = "0.9"
+rayon = "1"
+rmp-serde = "1"
+roaring = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1.55", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
