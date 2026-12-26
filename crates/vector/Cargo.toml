@@ -13,11 +13,11 @@ workspace = true
 coldseek-core.workspace = true
 bytes.workspace = true
 crc32fast.workspace = true
-futures.workspace = true
 rand.workspace = true
 rayon.workspace = true
 roaring.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 proptest.workspace = true
 tokio.workspace = true
