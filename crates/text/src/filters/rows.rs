@@ -27,8 +27,8 @@ pub(super) fn put_rows(out: &mut Vec<u8>, rows: &[u32]) {
         return;
     }
     out.push(0);
-    // Run compression stays off. It saved a few percent on arXiv attributes, and
-    // made combining the bitmaps of a year range about 100 times slower.
+    // Run compression stays off. On 100,000 arXiv papers in date order it saved
+    // 5% of the file and made a year range about 100 times slower to evaluate.
     let bitmap: RoaringBitmap = rows.iter().copied().collect();
     // Writing to a Vec has no way to fail.
     let _ = bitmap.serialize_into(&mut *out);

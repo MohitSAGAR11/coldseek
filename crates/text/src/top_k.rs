@@ -16,7 +16,7 @@ use coldseek_core::{Result, ScoredRow};
 use roaring::RoaringBitmap;
 
 use crate::{
-    bm25::{Points, to_score},
+    bm25::{Points, points_below, to_score},
     postings::{PostingList, Segment},
 };
 
@@ -49,12 +49,18 @@ impl Eq for Ranked {}
 struct Best {
     k: usize,
     heap: BinaryHeap<Ranked>,
+    /// Fewer points than this are sure to be too few. Most rows fail this cheap
+    /// first test.
+    floor: Points,
 }
 
 impl Best {
     /// Whether a row at `row` or later, with at most `points`, could still enter.
     /// Compares exactly what the final sort compares, ties included.
     fn admits(&self, points: Points, row: u32) -> bool {
+        if points < self.floor {
+            return false;
+        }
         let candidate = ScoredRow { row, score: to_score(points) };
         self.heap.len() < self.k || self.heap.peek().is_some_and(|worst| Ranked(candidate) < *worst)
     }
@@ -65,6 +71,9 @@ impl Best {
                 self.heap.pop();
             }
             self.heap.push(Ranked(ScoredRow { row, score: to_score(points) }));
+            if self.heap.len() == self.k {
+                self.floor = self.heap.peek().map_or(0, |worst| points_below(worst.0.score));
+            }
         }
     }
 }
@@ -81,7 +90,7 @@ pub(crate) fn top_k(
     order.retain(|(bound, _)| *bound > 0);
     order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
 
-    let mut best = Best { k, heap: BinaryHeap::new() };
+    let mut best = Best { k, heap: BinaryHeap::new(), floor: 0 };
     let mut scratch = Window::new(segment);
     for (bound, w) in order {
         let start = w * WINDOW;
@@ -237,7 +246,7 @@ mod tests {
             next = block[block.len() - 1] + 1;
             blocks.push(BlockInfo { last_row: next - 1, peak: scorer().peak([(1, 50)].into_iter()) });
         }
-        let mut writer = DictWriter::default();
+        let mut writer = DictWriter::new(ROWS);
         writer.add_cold("t", rows.len() as u32, &data, &blocks).unwrap();
         let s = writer.finish();
         let dict = Dict::open(s.index.into(), s.pages.into(), s.blocks.into(), ROWS, data.len() as u64).unwrap();

@@ -72,7 +72,8 @@ async fn tight_bounds_and_ties_across_many_windows() {
         let (blobs, index) = text_index(&docs).await;
         for _ in 0..25 {
             let query: Vec<String> = (0..1 + rng.below(4)).map(|_| format!("w{}", rng.zipf(60))).collect();
-            let stats = index.stats(&query);
+            let own = index.stats(&query);
+            let stats = if rng.below(2) == 0 { foreign_stats(&mut rng, &own) } else { own };
             let k = 1 + rng.below(60) as usize;
             let hits = index.search(&blobs, &query, &stats, k, None).await.unwrap();
             assert_eq!(hits, exhaustive(&query, &stats, &docs, k, |_| true), "seed {seed} query {query:?} k {k}");

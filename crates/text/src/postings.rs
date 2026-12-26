@@ -6,7 +6,7 @@ use coldseek_core::Result;
 use crate::{
     bm25::{Points, Scorer},
     codec::{BLOCK, block_len, corrupt, read_block},
-    dict::{Dict, Place, TermInfo},
+    dict::{Dict, Place, TermInfo, is_dense},
 };
 
 /// What every list of one search shares.
@@ -25,9 +25,6 @@ impl Segment<'_> {
         self.lengths.len() as u32
     }
 }
-
-/// A list is sparse if its blocks span more rows than this on average.
-const SPARSE_SPAN: u32 = 4096;
 
 struct Block {
     last_row: u32,
@@ -72,7 +69,7 @@ impl PostingList {
                 (list.rows, list.tfs) = (vec![*row], vec![*tf]);
                 list.become_one_block(segment)?;
             }
-            Place::Cold { .. } if df.div_ceil(BLOCK) <= segment.rows().div_ceil(SPARSE_SPAN) as usize => {
+            Place::Cold { .. } if !is_dense(info.df, segment.rows()) => {
                 list.decode_all(segment)?;
                 list.become_one_block(segment)?;
             }
@@ -205,5 +202,55 @@ impl PostingList {
     /// Points of the posting at `i` in the loaded block.
     pub(crate) fn points(&self, segment: &Segment, i: usize) -> Points {
         segment.scorer.points(self.weight, self.tfs[i], segment.lengths[self.rows[i] as usize])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        bm25::Peak,
+        codec::put_block,
+        dict::{BlockInfo, DictWriter},
+    };
+    use proptest::prelude::*;
+
+    const ROWS: u32 = 3000;
+
+    proptest! {
+        /// The checksum is not consulted here, so only the structural checks
+        /// stand between damaged bytes and a panic.
+        #[test]
+        fn damaged_postings_never_panic(
+            df in prop_oneof![Just(100u32), Just(1000u32)], at in any::<prop::sample::Index>(), value in any::<u8>(),
+            cut in 0usize..3,
+        ) {
+            let rows: Vec<u32> = (0..df).map(|i| i * 2).collect();
+            let (mut data, mut blocks, mut next) = (Vec::new(), Vec::new(), 0);
+            for block in rows.chunks(BLOCK) {
+                put_block(&mut data, next, block, &vec![2; block.len()]);
+                next = block[block.len() - 1] + 1;
+                blocks.push(BlockInfo { last_row: next - 1, peak: Peak(u16::MAX) });
+            }
+            let mut writer = DictWriter::new(ROWS);
+            writer.add_cold("t", df, &data, &blocks).unwrap();
+            let s = writer.finish();
+            let dict = Dict::open(s.index.into(), s.pages.into(), s.blocks.into(), ROWS, data.len() as u64).unwrap();
+            let info = dict.find("t").unwrap().unwrap();
+            let lengths = [9; ROWS as usize];
+            let scorer = || Scorer::new(1, 9);
+            let segment = Segment { dict: &dict, lengths: &lengths, scorer: scorer(), own: scorer() };
+
+            let at = at.index(data.len());
+            data[at] = value;
+            data.truncate(data.len() - cut);
+            if let Ok(mut list) = PostingList::open(&segment, &info, 1.0, data.into()) {
+                for block in 0..list.block_count() {
+                    if list.load(block).is_ok() {
+                        prop_assert!(list.rows().iter().all(|row| *row < ROWS));
+                    }
+                }
+            }
+        }
     }
 }

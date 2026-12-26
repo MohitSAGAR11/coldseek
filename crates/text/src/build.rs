@@ -78,7 +78,7 @@ impl Inverter {
         let mut terms: Vec<(String, u32)> = std::mem::take(&mut self.ids).into_iter().collect();
         terms.sort_unstable();
         let scorer = Scorer::new(self.lengths.len() as u64, self.tokens);
-        let mut dict = DictWriter::default();
+        let mut dict = DictWriter::new(self.lengths.len() as u32);
         let mut cold = Vec::new();
         for (term, id) in terms {
             let list = std::mem::take(&mut self.postings[id as usize]);

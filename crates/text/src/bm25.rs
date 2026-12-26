@@ -18,10 +18,10 @@ pub const B: f64 = 0.75;
 pub const TITLE_WEIGHT: u32 = 3;
 
 /// Only this many distinct terms of a query are used: the ones with the highest
-/// weight, so the rarest. Each one costs a posting list, and at a million
-/// documents a common word's list is hundreds of kilobytes. The choice depends
-/// only on the query and the corpus statistics, so every segment and the tail
-/// make the same one.
+/// weight, so the rarest. This bounds what one query can fetch: the 16
+/// commonest terms of 100,000 arXiv papers take 401 KB together, and posting
+/// lists grow in proportion to the corpus. The choice depends only on the query
+/// and the corpus statistics, so every segment and the tail make the same one.
 pub const MAX_QUERY_TERMS: usize = 16;
 
 /// Keeps a query of one word pasted many times inside `Points`.
@@ -36,6 +36,12 @@ const POINT: f64 = (1u64 << 32) as f64;
 
 pub(crate) fn to_score(points: Points) -> f32 {
     (points as f64 / POINT) as f32
+}
+
+/// Points that are sure to give a lower score than `score`. Slightly fewer than
+/// necessary, to stay clear of the rounding in `to_score`.
+pub(crate) fn points_below(score: f32) -> Points {
+    (f64::from(score) * (1.0 - 1e-6) * POINT) as Points
 }
 
 /// Document length in one byte: exact below 64, then 16 steps per doubling, so
@@ -97,7 +103,8 @@ impl Scorer {
     pub(crate) fn bound(&self, weight: f64, peak: Peak, segment: &Self) -> Points {
         let share = f64::from(peak.0) / f64::from(u16::MAX);
         let shrink = (segment.average_length / self.average_length).min(1.0);
-        (weight * share / (share + shrink * (1.0 - share)) * POINT) as Points
+        // As in `points`, no match is worth nothing.
+        ((weight * share / (share + shrink * (1.0 - share)) * POINT) as Points).max(1)
     }
 
     /// `weight - weight / (1 + tf / norm)` is the textbook fraction rearranged.
@@ -167,6 +174,13 @@ mod tests {
 
     proptest! {
         #[test]
+        fn fewer_points_than_the_floor_always_score_lower(points in 1u64..1 << 50, fewer in 1u64..1000) {
+            let score = to_score(points);
+            let below = points_below(score).saturating_sub(fewer);
+            prop_assert!(to_score(below) < score);
+        }
+
+        #[test]
         fn length_rounding_stays_within_a_few_percent(length in 0u32..250_000) {
             let error = f64::from(decode_length(encode_length(length))) - f64::from(length);
             prop_assert!(error.abs() <= f64::from(length) * 0.032);
@@ -186,7 +200,7 @@ mod tests {
         #[test]
         fn a_peak_bounds_its_block_under_any_statistics(
             postings in proptest::collection::vec((prop_oneof![1u32..8, 1u32..=u32::MAX], any::<u8>()), 1..20),
-            weight in 1e-6f64..1e6, own in 0u64..1_000_000, other in prop_oneof![0u64..1_000_000, 0u64..1_000_000_000],
+            weight in prop_oneof![1e-12f64..1e-9, 1e-6f64..1e6], own in 0u64..1_000_000, other in prop_oneof![0u64..1_000_000, 0u64..1_000_000_000],
         ) {
             let (segment, query) = (Scorer::new(1000, own), Scorer::new(1000, other));
             let peak = segment.peak(postings.iter().copied());

@@ -11,7 +11,7 @@
 //! entry:      shared:u8 rest:u8 bytes.. df:varint place
 //! place:      row:varint tf:varint         when df = 1, so half the terms need no read
 //!             len:varint crc:u32           otherwise
-//! block info: { last_row:u32 peak:u16 } per 128 postings, when df > 128
+//! block info: { last_row:u32 peak:u16 } per 128 postings, for dense lists
 //! ```
 //!
 //! One checksum covers a term's whole posting list, because a search always
@@ -35,7 +35,7 @@ pub(crate) enum Place {
     /// The only posting, stored in the dictionary itself.
     Inline { row: u32, tf: u32 },
     /// Bytes of the postings section, and the first entry in the block info
-    /// (meaningful only for lists longer than one block).
+    /// (meaningful only for dense lists).
     Cold { bytes: Range<u64>, crc: u32, first_block: u32 },
 }
 
@@ -52,12 +52,16 @@ pub(crate) struct BlockInfo {
     pub(crate) peak: Peak,
 }
 
-fn has_block_info(df: u32) -> bool {
-    df as usize > BLOCK
+/// A list is dense if its blocks span fewer rows than this on average. A sparse
+/// one is quicker to decode whole than to skip through, and has no block info.
+const DENSE_SPAN: u32 = 4096;
+
+pub(crate) fn is_dense(df: u32, docs: u32) -> bool {
+    df.div_ceil(BLOCK as u32) > docs.div_ceil(DENSE_SPAN)
 }
 
-#[derive(Default)]
 pub(crate) struct DictWriter {
+    docs: u32,
     index: Vec<u8>,
     pages: Vec<u8>,
     blocks: Vec<u8>,
@@ -74,6 +78,10 @@ pub(crate) struct DictSections {
 }
 
 impl DictWriter {
+    pub(crate) fn new(docs: u32) -> Self {
+        Self { docs, index: vec![], pages: vec![], blocks: vec![], previous: vec![], terms: 0, cold: 0 }
+    }
+
     /// `term` must sort after every earlier one.
     fn start_entry(&mut self, term: &str, df: u32) -> Result<()> {
         if self.terms.is_multiple_of(PAGE) {
@@ -108,7 +116,7 @@ impl DictWriter {
         put_varint(&mut self.pages, postings.len() as u64);
         self.pages.extend_from_slice(&crc32fast::hash(postings).to_le_bytes());
         self.cold += postings.len() as u64;
-        if has_block_info(df) {
+        if is_dense(df, self.docs) {
             for block in blocks {
                 self.blocks.extend_from_slice(&block.last_row.to_le_bytes());
                 self.blocks.extend_from_slice(&block.peak.0.to_le_bytes());
@@ -123,6 +131,7 @@ impl DictWriter {
 }
 
 pub(crate) struct Dict {
+    docs: u32,
     index: Bytes,
     pages: Bytes,
     blocks: Bytes,
@@ -130,6 +139,7 @@ pub(crate) struct Dict {
 
 /// Running position while walking a page.
 struct PageWalk<'a> {
+    docs: u32,
     reader: Reader<'a>,
     cold: u64,
     block: u32,
@@ -159,7 +169,7 @@ impl PageWalk<'_> {
         let crc = self.reader.u32()?;
         let (start, first_block) = (self.cold, self.block);
         self.cold = start.checked_add(len).ok_or_else(|| corrupt("posting offset overflow"))?;
-        if has_block_info(df) {
+        if is_dense(df, self.docs) {
             let blocks = df.div_ceil(BLOCK as u32);
             self.block = first_block.checked_add(blocks).ok_or_else(|| corrupt("block offset overflow"))?;
         }
@@ -170,7 +180,7 @@ impl PageWalk<'_> {
 impl Dict {
     /// Walks every entry once, so that later lookups cannot fail.
     pub(crate) fn open(index: Bytes, pages: Bytes, blocks: Bytes, docs: u32, cold_len: u64) -> Result<Self> {
-        let dict = Self { index, pages, blocks };
+        let dict = Self { docs, index, pages, blocks };
         if !dict.index.len().is_multiple_of(4) || !dict.blocks.len().is_multiple_of(BLOCK_INFO) {
             return Err(corrupt("dictionary section has a partial entry"));
         }
@@ -219,7 +229,7 @@ impl Dict {
         let bytes = self.pages.get(start..end).ok_or_else(|| corrupt("dictionary page out of bounds"))?;
         let mut reader = Reader::new(bytes);
         let (cold, block) = (reader.varint()?, reader.varint32()?);
-        Ok(PageWalk { reader, cold, block, term: Vec::new() })
+        Ok(PageWalk { docs: self.docs, reader, cold, block, term: Vec::new() })
     }
 
     pub(crate) fn find(&self, term: &str) -> Result<Option<TermInfo>> {
@@ -250,7 +260,7 @@ impl Dict {
         let start = first_block as usize * BLOCK_INFO;
         let len = (df as usize).div_ceil(BLOCK) * BLOCK_INFO;
         let bytes = self.blocks.get(start..start + len).ok_or_else(|| corrupt("block info out of bounds"))?;
-        Ok(bytes.chunks_exact(BLOCK_INFO).map(|b| BlockInfo {
+        Ok(bytes.as_chunks::<BLOCK_INFO>().0.iter().map(|b| BlockInfo {
             last_row: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
             peak: Peak(u16::from_le_bytes([b[4], b[5]])),
         }))
@@ -263,7 +273,7 @@ mod tests {
     use proptest::prelude::*;
 
     fn sample(terms: &[String]) -> (DictSections, u64) {
-        let mut writer = DictWriter::default();
+        let mut writer = DictWriter::new(1000);
         let blocks = [BlockInfo { last_row: 9, peak: Peak(7) }; 2];
         let mut cold = 0;
         for (i, term) in terms.iter().enumerate() {
