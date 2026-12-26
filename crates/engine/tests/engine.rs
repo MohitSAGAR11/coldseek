@@ -159,7 +159,9 @@ async fn servers_compacting_at_once_lose_nothing() {
     for round in 0..6u64 {
         a.upsert(&ns(), docs(round * 10..round * 10 + 5, 1)).await.unwrap();
         b.upsert(&ns(), docs(round * 10 + 5..round * 10 + 10, 1)).await.unwrap();
-        for r in <[_; 2]>::from(tokio::join!(a.compact(&ns()), b.compact(&ns()))) {
+        let ns = ns();
+        let (ra, rb) = tokio::join!(a.compact(&ns), b.compact(&ns));
+        for r in [ra, rb] {
             assert!(matches!(r, Ok(_) | Err(Error::Conflict(_))), "{r:?}");
         }
     }
