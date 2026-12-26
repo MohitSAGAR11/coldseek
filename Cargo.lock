@@ -421,9 +421,9 @@ dependencies = [
  "bytes",
  "coldseek-core",
  "crc32fast",
- "futures",
  "proptest",
  "roaring",
+ "serde_json",
  "tokio",
 ]
 
