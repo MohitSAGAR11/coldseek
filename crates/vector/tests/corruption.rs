@@ -1,0 +1,86 @@
+//! Damaged bytes must surface as `Error::Corrupt`: never a panic or a wrong answer.
+
+mod common;
+
+use coldseek_core::Error;
+use coldseek_vector::{BuildParams, BuiltVectors, Matrix, SearchParams, build};
+use common::{Topics, file_ref, reopen};
+use proptest::prelude::*;
+
+const ALL: SearchParams = SearchParams { k: 400, probes: usize::MAX, rerank: usize::MAX };
+
+fn sample() -> (Matrix, BuiltVectors) {
+    common::limit_threads();
+    let vectors = Topics::new(4, 24, 1).sample(400, 2);
+    let built = build(&vectors, &BuildParams::default()).unwrap();
+    (vectors, built)
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread().build().unwrap()
+}
+
+/// Opens the bytes and runs a search that reads every block.
+fn read_everything(bytes: Vec<u8>, vectors: &Matrix, built: &BuiltVectors) -> Result<usize, Error> {
+    runtime().block_on(async {
+        let (blobs, index) = reopen(bytes, &file_ref(built)).await;
+        let out = index?.search(&blobs, &blobs, vectors.row(0), &ALL, None).await?;
+        Ok(out.hits.len())
+    })
+}
+
+#[test]
+fn undamaged_bytes_read_back_every_row() {
+    let (vectors, built) = sample();
+    assert_eq!(read_everything(built.file.bytes.to_vec(), &vectors, &built).unwrap(), 400);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(400))]
+
+    #[test]
+    fn any_flipped_byte_is_reported(position in any::<proptest::sample::Index>(), flip in 1u8..=255) {
+        let (vectors, built) = {
+            static ONCE: std::sync::OnceLock<(Matrix, BuiltVectors)> = std::sync::OnceLock::new();
+            ONCE.get_or_init(sample)
+        };
+        let mut bytes = built.file.bytes.to_vec();
+        let at = position.index(bytes.len());
+        bytes[at] ^= flip;
+        let result = read_everything(bytes, vectors, built);
+        prop_assert!(matches!(result, Err(Error::Corrupt(_))), "byte {at}: {result:?}");
+    }
+}
+
+#[test]
+fn swapped_records_are_reported_even_though_each_one_is_intact() {
+    let (vectors, built) = sample();
+    let bytes = &built.file.bytes;
+    // The file ends with one record per row: scale, 24 dimensions padded to 64, checksum.
+    let record = 4 + 64 + 4;
+    let split = bytes.len() - record;
+    let mut swapped = bytes.to_vec();
+    swapped[split - record..split].copy_from_slice(&bytes[split..]);
+    swapped[split..].copy_from_slice(&bytes[split - record..split]);
+    assert_ne!(swapped, bytes[..]);
+    assert!(matches!(read_everything(swapped, &vectors, &built), Err(Error::Corrupt(_))));
+}
+
+#[test]
+fn truncated_files_are_reported() {
+    let (vectors, built) = sample();
+    let len = built.file.bytes.len();
+    for keep in [0, 1, 100, built.file.hot_len as usize - 1, built.file.hot_len as usize, len - 1] {
+        let result = read_everything(built.file.bytes[..keep].to_vec(), &vectors, &built);
+        assert!(matches!(result, Err(Error::Corrupt(_))), "kept {keep} of {len}: {result:?}");
+    }
+}
+
+#[test]
+fn a_manifest_that_disagrees_with_the_file_is_reported() {
+    let (_, built) = sample();
+    let mut reference = file_ref(&built);
+    reference.len -= 1;
+    let (_, index) = runtime().block_on(reopen(built.file.bytes.to_vec(), &reference));
+    assert!(matches!(index.err(), Some(Error::Corrupt(_))));
+}

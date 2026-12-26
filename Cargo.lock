@@ -428,10 +428,10 @@ dependencies = [
 name = "coldseek-vector"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "coldseek-core",
  "crc32fast",
- "futures",
  "proptest",
  "rand 0.9.5",
  "rayon",
