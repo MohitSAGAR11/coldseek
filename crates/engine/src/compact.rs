@@ -10,7 +10,7 @@ use roaring::RoaringBitmap;
 
 use crate::{
     Env,
-    namespace::NamespaceState,
+    namespace::{NamespaceState, replaced},
     objects, raw,
     segment::{self, BuiltSegment},
     snapshot::{LiveSegment, Snapshot, build_tombstones},
@@ -102,7 +102,8 @@ async fn gather(state: &NamespaceState, snap: &Snapshot, plan: &Plan<'_>) -> Res
         let mut rows = RoaringBitmap::new();
         rows.insert_range(0..s.meta.rows);
         let rows: Vec<u32> = (rows - &s.dead).into_iter().collect();
-        let (matrix, stored) = futures::try_join!(raw::read_all(&reader, file), s.open.docs.fetch(&reader, &rows))?;
+        let (matrix, stored) =
+            futures::try_join!(raw::read_all(&reader, file), s.open.docs.fetch(&reader, &rows)).map_err(replaced)?;
         docs.extend(rows.iter().zip(stored).map(|(&row, d)| Document {
             id: d.id,
             vector: matrix.row(row as usize).to_vec(),

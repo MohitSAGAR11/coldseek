@@ -28,7 +28,7 @@ use roaring::RoaringBitmap;
 use crate::{
     EngineConfig,
     docstore::StoredDoc,
-    namespace::NamespaceState,
+    namespace::{NamespaceState, replaced},
     snapshot::{LiveSegment, Snapshot},
 };
 
@@ -131,7 +131,7 @@ async fn run(
         }
         by_text(snap, &req.text, &reader.stage(trips_before + 1, "postings"), &allow, &tail, depth).await
     };
-    let ((vectors, scanned), text) = futures::try_join!(vectors, text)?;
+    let ((vectors, scanned), text) = futures::try_join!(vectors, text).map_err(replaced)?;
 
     let ranked: Vec<(Key, f32)> = match req.mode {
         Mode::Vector => vectors.clone(),
@@ -139,7 +139,7 @@ async fn run(
         Mode::Hybrid => coldseek_text::fuse(&[keys(&vectors), keys(&text)]),
     };
     let top = &ranked[..ranked.len().min(req.k)];
-    let docs = fetch(snap, &tail, top, &reader.stage(trips_before + 3, "docs")).await?;
+    let docs = fetch(snap, &tail, top, &reader.stage(trips_before + 3, "docs")).await.map_err(replaced)?;
     let (vector_ranks, text_ranks) = (ranks(&vectors), ranks(&text));
     let hits = top
         .iter()

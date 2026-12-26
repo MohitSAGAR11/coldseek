@@ -14,6 +14,16 @@ use crate::{EngineConfig, Env, snapshot::Snapshot};
 
 const RELOADS: u32 = 5;
 
+/// Turns a missing segment file into a conflict. The manifest named it, so another
+/// server has replaced it since. "Not found" would be an answer about the
+/// document or namespace the caller asked for, and a wrong one.
+pub fn replaced(e: Error) -> Error {
+    match e {
+        Error::NotFound(key) => Error::Conflict(format!("{key} was replaced while it was being read")),
+        e => e,
+    }
+}
+
 struct Refreshed {
     started: u64,
     snapshot: Arc<Snapshot>,
@@ -85,9 +95,7 @@ impl NamespaceState {
                 Ok(s) => return Ok(s),
                 // The log was trimmed, or a merged segment deleted, under us. The
                 // current manifest no longer depends on what went missing.
-                Err(e @ (Error::Conflict(_) | Error::NotFound(_)))
-                    if prev.is_some() || matches!(e, Error::Conflict(_)) =>
-                {
+                Err(e @ Error::Conflict(_)) => {
                     last_error = e;
                     prev = None;
                 }
@@ -124,7 +132,8 @@ impl NamespaceState {
         };
         // Hot regions live inside the open segment, so they skip the block cache.
         let reader = self.cache.reader(true);
-        let next = Snapshot::assemble(&reader, manifest, version, entries, prev.map(Arc::as_ref)).await?;
+        let next =
+            Snapshot::assemble(&reader, manifest, version, entries, prev.map(Arc::as_ref)).await.map_err(replaced)?;
         Ok(Arc::new(next))
     }
 

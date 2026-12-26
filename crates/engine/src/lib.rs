@@ -116,7 +116,8 @@ impl Engine {
         }
         for s in &snap.segments {
             if let Some(row) = s.open.docs.row_of(id).filter(|row| !s.dead.contains(*row)) {
-                return Ok(s.open.docs.fetch(&self.cache.reader(false), &[row]).await?.pop());
+                let found = s.open.docs.fetch(&self.cache.reader(false), &[row]).await;
+                return Ok(found.map_err(namespace::replaced)?.pop());
             }
         }
         Ok(None)
