@@ -10,7 +10,7 @@ use coldseek_storage::{BlockCache, ManifestStore, WalReader, WalWriter};
 use object_store::ObjectStore;
 use tokio::sync::{Mutex, OnceCell};
 
-use crate::{EngineConfig, snapshot::Snapshot};
+use crate::{EngineConfig, Env, snapshot::Snapshot};
 
 const RELOADS: u32 = 5;
 
@@ -24,6 +24,7 @@ pub struct NamespaceState {
     pub store: Arc<dyn ObjectStore>,
     pub cfg: EngineConfig,
     pub cache: BlockCache,
+    pub env: Env,
     pub manifests: ManifestStore,
     wal: WalReader,
     writer: OnceCell<WalWriter>,
@@ -35,10 +36,10 @@ pub struct NamespaceState {
 }
 
 impl NamespaceState {
-    pub fn new(ns: Namespace, store: Arc<dyn ObjectStore>, cache: BlockCache, cfg: EngineConfig) -> Self {
+    pub fn new(ns: Namespace, store: Arc<dyn ObjectStore>, cache: BlockCache, cfg: EngineConfig, env: Env) -> Self {
         Self {
-            manifests: ManifestStore::new(store.clone(), ns.clone()),
-            wal: WalReader::new(store.clone(), ns.clone()),
+            manifests: ManifestStore::with_seed(store.clone(), ns.clone(), env.random_seed()),
+            wal: WalReader::with_seed(store.clone(), ns.clone(), env.random_seed()),
             writer: OnceCell::new(),
             ticket: AtomicU64::new(0),
             refreshing: Mutex::new(None),
@@ -48,6 +49,7 @@ impl NamespaceState {
             store,
             cfg,
             cache,
+            env,
         }
     }
 
@@ -135,7 +137,8 @@ impl NamespaceState {
                     Err(e) => return Err(e),
                 }
             }
-            WalWriter::open(self.store.clone(), self.ns.clone(), self.cfg.wal.clone()).await
+            let id = self.env.random_id();
+            WalWriter::open_as(self.store.clone(), self.ns.clone(), self.cfg.wal.clone(), id).await
         };
         self.writer.get_or_try_init(open).await
     }

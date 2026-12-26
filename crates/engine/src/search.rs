@@ -8,7 +8,11 @@
 //! nothing changed and the result stands. Otherwise it is thrown away and the
 //! search runs again on the new view.
 
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::Instant,
+};
 
 use coldseek_core::{
     Document, Filter, Result, ScoredRow,
@@ -235,7 +239,8 @@ async fn fetch(
     top: &[(Key, f32)],
     reader: &TracedReader,
 ) -> Result<Vec<StoredDoc>> {
-    let mut rows: HashMap<u32, Vec<(usize, u32)>> = HashMap::new();
+    // Ordered, so that the same query makes its requests in the same order.
+    let mut rows: BTreeMap<u32, Vec<(usize, u32)>> = BTreeMap::new();
     let mut out: Vec<Option<StoredDoc>> = vec![None; top.len()];
     for (i, ((segment, row), _)) in top.iter().enumerate() {
         if *segment == TAIL {
