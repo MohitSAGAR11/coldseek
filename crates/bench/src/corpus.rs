@@ -24,9 +24,10 @@ pub struct DocRow {
 }
 
 impl DocRow {
-    /// What gets embedded. The server must embed documents the same way.
+    /// What gets embedded. Must equal `coldseek_embed::document_text`, which the
+    /// server uses, or the same paper would get two different vectors.
     pub fn embedding_text(&self) -> String {
-        format!("{}. {}", self.title, self.text)
+        if self.title.is_empty() { self.text.clone() } else { format!("{}\n{}", self.title, self.text) }
     }
 }
 
@@ -68,6 +69,14 @@ pub fn file_sha256(path: &Path) -> Result<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embeds_the_same_text_as_the_server() {
+        let row =
+            |title: &str| DocRow { id: "a".into(), title: title.into(), text: "seek".into(), attrs: Attrs::new() };
+        assert_eq!(row("Cold").embedding_text(), "Cold\nseek");
+        assert_eq!(row("").embedding_text(), "seek");
+    }
 
     #[test]
     fn a_bad_line_is_reported_with_its_number() {

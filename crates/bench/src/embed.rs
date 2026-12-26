@@ -17,7 +17,7 @@ const WINDOW: usize = 64 * BATCH;
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 pub enum Kind {
-    /// `title + ". " + text` of each paper.
+    /// The title and abstract of each paper.
     Docs,
     /// The query text alone.
     Queries,
