@@ -1,7 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc d7e873569b26ea3cf12819b31904a7e5f0442553e289298134a6227cd62a8de6 # shrinks to rows = [], copies = 1, filters = [Eq { attr: "x", value: Int(0) }]

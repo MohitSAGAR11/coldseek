@@ -58,30 +58,40 @@ async fn pruned_results_equal_exhaustive_results() {
     }
 }
 
-/// Thousands of equal scores: only the row number decides who is in the top k.
+/// Every document has four words, so a block's bound is the exact score of its
+/// best posting, and any bound that is even slightly too low loses a result.
+/// Few distinct scores also mean ties at nearly every cutoff, across windows
+/// that are not visited in row order.
 #[tokio::test]
-async fn ties_at_the_cutoff_go_to_the_lowest_rows() {
-    let docs: Vec<String> = (0..9000).map(|i| if i % 2 == 0 { "cat dog".into() } else { "cat bird".into() }).collect();
-    let docs = as_pairs(&docs);
-    let (blobs, index) = text_index(&docs).await;
-    for query in [vec!["cat".to_owned()], vec!["cat".to_owned(), "dog".to_owned()]] {
-        let stats = index.stats(&query);
-        let hits = index.search(&blobs, &query, &stats, 7, None).await.unwrap();
-        assert_eq!(hits, exhaustive(&query, &stats, &docs, 7, |_| true));
+async fn tight_bounds_and_ties_across_many_windows() {
+    for seed in 0..3 {
+        let mut rng = Rng::new(seed + 100);
+        let docs: Vec<String> =
+            (0..30_000).map(|_| (0..4).map(|_| format!("w{} ", rng.zipf(60))).collect::<String>()).collect();
+        let docs = as_pairs(&docs);
+        let (blobs, index) = text_index(&docs).await;
+        for _ in 0..25 {
+            let query: Vec<String> = (0..1 + rng.below(4)).map(|_| format!("w{}", rng.zipf(60))).collect();
+            let stats = index.stats(&query);
+            let k = 1 + rng.below(60) as usize;
+            let hits = index.search(&blobs, &query, &stats, k, None).await.unwrap();
+            assert_eq!(hits, exhaustive(&query, &stats, &docs, k, |_| true), "seed {seed} query {query:?} k {k}");
+        }
     }
 }
 
-/// A term frequency too large for its one-byte summary must still bound its block.
+/// Both long documents look the same in the one-byte block summary. The better
+/// one comes second, so it is found only if the summary counts as "any more".
 #[tokio::test]
 async fn huge_term_frequencies_are_not_pruned_away() {
-    let docs: Vec<String> =
-        (0..4000).map(|i| if i == 3777 { "cat ".repeat(5000) } else { "cat dog ".repeat(3) }).collect();
+    let repeats = |row| [(100, 1000), (9000, 5000)].iter().find(|(r, _)| *r == row).map_or(1, |(_, n)| *n);
+    let docs: Vec<String> = (0..10_000).map(|row| "cat ".repeat(repeats(row))).collect();
     let docs = as_pairs(&docs);
     let (blobs, index) = text_index(&docs).await;
-    let query = vec!["cat".to_owned(), "dog".to_owned()];
+    let query = vec!["cat".to_owned()];
     let own = index.stats(&query);
-    for stats in [own.clone(), CorpusStats { tokens: own.docs * 100_000, ..own }] {
-        let hits = index.search(&blobs, &query, &stats, 3, None).await.unwrap();
-        assert_eq!(hits, exhaustive(&query, &stats, &docs, 3, |_| true));
-    }
+    let stats = CorpusStats { tokens: own.docs * 100_000, ..own };
+    let hits = index.search(&blobs, &query, &stats, 1, None).await.unwrap();
+    assert_eq!(hits[0].row, 9000);
+    assert_eq!(hits, exhaustive(&query, &stats, &docs, 1, |_| true));
 }
