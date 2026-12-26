@@ -6,7 +6,13 @@ import { paperUrl } from "./reply.js";
 import { waterfall } from "./waterfall.js";
 
 /** Names for what the engine reads. Unknown stages are shown as they come. */
-const STAGES = { codes: "Vector codes", postings: "Keyword postings", rerank: "Rerank vectors", docs: "Documents" };
+const STAGES = {
+  freshness: "Freshness check",
+  codes: "Vector codes",
+  postings: "Keyword postings",
+  rerank: "Rerank vectors",
+  docs: "Documents",
+};
 
 export function drawHits(hits, mode) {
   byId("hits").replaceChildren(...hits.map((hit) => el("li", {}, paper(hit, mode))));

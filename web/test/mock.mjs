@@ -21,12 +21,14 @@ const read = (trip, stage, file, start_us, took_us, requests, bytes, cache_hits)
 function trace(fresh) {
   const reads = fresh
     ? [
+        read(1, "freshness", "manifest", 60, 21_300, 3, 0, 0),
         read(1, "codes", "vectors", 400, 31_200, 32, 1_310_000, 0),
         read(1, "postings", "text", 450, 24_800, 5, 212_000, 0),
         read(2, "rerank", "vectors", 34_100, 22_400, 18, 51_200, 0),
         read(3, "docs", "docs", 58_300, 19_100, 10, 24_600, 0),
       ]
     : [
+        read(1, "freshness", "manifest", 60, 18_900, 3, 0, 0),
         read(1, "codes", "vectors", 400, 900, 0, 0, 32),
         read(1, "postings", "text", 450, 300, 0, 0, 5),
         read(2, "rerank", "vectors", 2_100, 17_300, 6, 17_000, 12),
@@ -34,7 +36,7 @@ function trace(fresh) {
       ];
   return {
     total_us: fresh ? 78_600 : 20_900,
-    round_trips: fresh ? 3 : 1,
+    round_trips: fresh ? 3 : 2,
     bytes_fetched: reads.reduce((sum, r) => sum + r.bytes, 0),
     reads,
     vectors_scanned: 31_904,
