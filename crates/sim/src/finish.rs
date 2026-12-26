@@ -1,0 +1,123 @@
+//! What has to be true once the clients are done and the network is fine.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use coldseek_core::service::SearchService;
+
+use crate::{
+    documents,
+    history::{Call, Key, Reply, Source, Version},
+    store::{World, files},
+    world::{Cluster, Server, healthy},
+};
+
+/// Client number of the final reads.
+const CHECKER: usize = 99;
+
+pub async fn finish(cluster: &Cluster, seed: u64) -> Vec<String> {
+    let mut wrong = vec![];
+    if cluster.world.manifest().is_none() {
+        return wrong;
+    }
+    let first = healthy(&cluster.world, &cluster.plan, 90, seed);
+    let before = agreed(cluster, &first, "before compacting", &mut wrong).await;
+    wrong.extend(leftovers(&cluster.world).await);
+
+    for (round, stage) in ["after compacting", "after compacting twice"].into_iter().enumerate() {
+        if let Err(e) = first.engine.compact(&cluster.world.ns).await {
+            wrong.push(format!("compacting undisturbed failed: {e}"));
+        }
+        let second = healthy(&cluster.world, &cluster.plan, 91 + round, seed ^ (round as u64 + 1));
+        for server in [&first, &second] {
+            let after = agreed(cluster, server, stage, &mut wrong).await;
+            if after != before {
+                wrong.push(format!("compacting changed the documents from {before:?} to {after:?}"));
+            }
+        }
+    }
+    match first.engine.stats(&cluster.world.ns).await {
+        Ok(s) if s.wal_entries == 0 => {}
+        other => wrong.push(format!("compacting left entries in the log: {other:?}")),
+    }
+    wrong.extend(leftovers(&cluster.world).await);
+    wrong
+}
+
+/// Reads everything in every way there is. All of them must agree.
+async fn agreed(cluster: &Cluster, server: &Server, stage: &str, wrong: &mut Vec<String>) -> BTreeMap<Key, Version> {
+    let all: Vec<Key> = (0..cluster.plan.keys).collect();
+    let mut by_id = BTreeMap::new();
+    for &key in &all {
+        by_id.extend(read(cluster, server, Source::Get, vec![key], stage, wrong).await);
+    }
+    for how in [Source::Text, Source::Vector, Source::Hybrid] {
+        let found = read(cluster, server, how, all.clone(), stage, wrong).await;
+        if found != by_id {
+            wrong.push(format!("{stage}: {how:?} search finds {found:?}, but by id there is {by_id:?}"));
+        }
+    }
+    for choice in 0..cluster.plan.keys.min(2) {
+        let keys = documents::scope(Source::Filtered, cluster.plan.keys, choice);
+        let found = read(cluster, server, Source::Filtered, keys.clone(), stage, wrong).await;
+        let expected: BTreeMap<_, _> = by_id.iter().filter(|(k, _)| keys.contains(k)).map(|(&k, &v)| (k, v)).collect();
+        if found != expected {
+            wrong.push(format!("{stage}: a filtered search finds {found:?}, but by id there is {expected:?}"));
+        }
+    }
+    match server.engine.stats(&cluster.world.ns).await {
+        Ok(stats) if stats.documents == by_id.len() as u64 => {}
+        other => wrong.push(format!("{stage}: stats say {other:?}, but there are {}", by_id.len())),
+    }
+    by_id
+}
+
+async fn read(
+    cluster: &Cluster,
+    server: &Server,
+    how: Source,
+    keys: Vec<Key>,
+    stage: &str,
+    wrong: &mut Vec<String>,
+) -> BTreeMap<Key, Version> {
+    match cluster.issue(CHECKER, server, Call::Read { how, keys }, 7, None).await {
+        Reply::Found(docs) => docs,
+        other => {
+            wrong.push(format!("{stage}: reading by {how:?} without faults: {other}"));
+            BTreeMap::new()
+        }
+    }
+}
+
+/// Nothing that is needed may be missing from the bucket.
+async fn leftovers(world: &Arc<World>) -> Vec<String> {
+    let Some(manifest) = world.manifest() else { return vec!["the manifest is gone".into()] };
+    let objects: BTreeMap<String, u64> = world.listing().await.into_iter().collect();
+    let mut wrong = vec![];
+    for (key, size) in manifest.segments.iter().flat_map(files) {
+        if objects.get(&key) != Some(&size) {
+            wrong.push(format!("the manifest names {key} with {size} bytes, storage has {:?}", objects.get(&key)));
+        }
+    }
+    let log: BTreeSet<u64> = objects.keys().filter_map(|k| world.position(k)).collect();
+    let end = log.last().copied().unwrap_or(0).max(manifest.wal_indexed);
+    let gaps: Vec<_> = (manifest.wal_floor..=end).filter(|seq| !log.contains(seq)).collect();
+    if !gaps.is_empty() {
+        wrong.push(format!("log entries {gaps:?} are missing, the floor is {}", manifest.wal_floor));
+    }
+    wrong
+}
+
+/// Objects no manifest will ever name again. They cost storage, nothing else.
+pub async fn orphans(world: &World) -> usize {
+    let Some(manifest) = world.manifest() else { return 0 };
+    let used: BTreeSet<String> = manifest
+        .segments
+        .iter()
+        .flat_map(files)
+        .map(|(key, _)| key)
+        .chain(manifest.retired.iter().map(|r| r.key.clone()))
+        .collect();
+    let segments = |key: &String| key.contains("/segments/") && !used.contains(key);
+    world.listing().await.into_iter().filter(|(key, _)| segments(key)).count()
+}

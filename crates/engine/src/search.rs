@@ -9,7 +9,7 @@
 //! search runs again on the new view.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
     time::Instant,
 };
@@ -28,7 +28,7 @@ use roaring::RoaringBitmap;
 use crate::{
     EngineConfig,
     docstore::StoredDoc,
-    namespace::NamespaceState,
+    namespace::{NamespaceState, replaced},
     snapshot::{LiveSegment, Snapshot},
 };
 
@@ -116,7 +116,7 @@ async fn run(
         }
         by_text(snap, &req.text, &reader.stage(trips_before + 1, "postings"), &allow, &tail, depth).await
     };
-    let ((vectors, scanned), text) = futures::try_join!(vectors, text)?;
+    let ((vectors, scanned), text) = futures::try_join!(vectors, text).map_err(replaced)?;
 
     let ranked: Vec<(Key, f32)> = match req.mode {
         Mode::Vector => vectors.clone(),
@@ -124,7 +124,7 @@ async fn run(
         Mode::Hybrid => coldseek_text::fuse(&[keys(&vectors), keys(&text)]),
     };
     let top = &ranked[..ranked.len().min(req.k)];
-    let docs = fetch(snap, top, &reader.stage(trips_before + 3, "docs")).await?;
+    let docs = fetch(snap, top, &reader.stage(trips_before + 3, "docs")).await.map_err(replaced)?;
     let (vector_ranks, text_ranks) = (ranks(&vectors), ranks(&text));
     let hits = top
         .iter()
@@ -219,7 +219,8 @@ async fn by_text(
 }
 
 async fn fetch(snap: &Snapshot, top: &[(Key, f32)], reader: &TracedReader) -> Result<Vec<StoredDoc>> {
-    let mut rows: HashMap<u32, Vec<(usize, u32)>> = HashMap::new();
+    // Ordered, so that the same query makes its requests in the same order.
+    let mut rows: BTreeMap<u32, Vec<(usize, u32)>> = BTreeMap::new();
     let mut out: Vec<Option<StoredDoc>> = vec![None; top.len()];
     for (i, ((segment, row), _)) in top.iter().enumerate() {
         if *segment == TAIL {

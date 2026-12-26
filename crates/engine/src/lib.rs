@@ -5,6 +5,7 @@
 
 mod compact;
 mod docstore;
+mod env;
 mod namespace;
 mod objects;
 mod raw;
@@ -31,6 +32,7 @@ use object_store::ObjectStore;
 
 pub use compact::CompactReport;
 pub use docstore::StoredDoc;
+pub use env::Env;
 use namespace::NamespaceState;
 
 #[derive(Debug, Clone)]
@@ -48,6 +50,10 @@ pub struct EngineConfig {
     pub merge_fanin: usize,
     /// How long replaced files stay, for readers still using the old manifest.
     pub retire_grace: Duration,
+    /// Log entries kept behind the indexed point, so a writer that is merely slow
+    /// is not mistaken for one that wrote to a deleted position. That mistake would
+    /// be harmless, since repeated batches are skipped, but costs another append.
+    pub wal_keep: u64,
 }
 
 impl Default for EngineConfig {
@@ -62,6 +68,7 @@ impl Default for EngineConfig {
             merge_max_rows: 20_000,
             merge_fanin: 6,
             retire_grace: Duration::from_secs(15 * 60),
+            wal_keep: 64,
         }
     }
 }
@@ -70,6 +77,7 @@ pub struct Engine {
     store: Arc<dyn ObjectStore>,
     cfg: EngineConfig,
     cache: BlockCache,
+    env: Env,
     namespaces: Namespaces,
 }
 
@@ -110,8 +118,12 @@ impl Drop for InUse<'_> {
 
 impl Engine {
     pub fn new(store: Arc<dyn ObjectStore>, cfg: EngineConfig) -> Self {
+        Self::with_env(store, cfg, Env::default())
+    }
+
+    pub fn with_env(store: Arc<dyn ObjectStore>, cfg: EngineConfig, env: Env) -> Self {
         let cache = BlockCache::new(store.clone(), cfg.cache_bytes);
-        Self { store, cfg, cache, namespaces: Mutex::new(HashMap::new()) }
+        Self { store, cfg, cache, env, namespaces: Mutex::new(HashMap::new()) }
     }
 
     /// Builds one segment straight from documents, bypassing the WAL. For the
@@ -124,8 +136,8 @@ impl Engine {
         let dim = self.cfg.dim;
         let docs = docs.into_iter().map(|d| d.validated(dim)).collect::<Result<Vec<_>>>()?;
         let keep_raw = docs.len() as u64 <= u64::from(self.cfg.merge_max_rows);
-        let built = compact::build_off_thread(docs, dim, keep_raw).await?;
-        let meta = segment::upload(&self.store, ns, built).await?;
+        let built = compact::build_off_thread(&self.env, docs, dim, keep_raw).await?;
+        let meta = segment::upload(&self.store, ns, self.env.random_id(), built).await?;
         let manifest = Manifest { segments: vec![meta], ..Manifest::empty(dim as u32) };
         state.manifests.create(&manifest).await.map(|_| ())
     }
@@ -144,7 +156,8 @@ impl Engine {
         }
         for s in &snap.segments {
             if let Some(row) = s.open.docs.row_of(id).filter(|row| !s.dead.contains(*row)) {
-                return Ok(s.open.docs.fetch(&self.cache.reader(false), &[row]).await?.pop());
+                let found = s.open.docs.fetch(&self.cache.reader(false), &[row]).await;
+                return Ok(found.map_err(namespace::replaced)?.pop());
             }
         }
         Ok(None)
@@ -157,7 +170,13 @@ impl Engine {
     }
 
     fn fresh_state(&self, ns: &Namespace) -> Arc<NamespaceState> {
-        Arc::new(NamespaceState::new(ns.clone(), self.store.clone(), self.cache.clone(), self.cfg.clone()))
+        Arc::new(NamespaceState::new(
+            ns.clone(),
+            self.store.clone(),
+            self.cache.clone(),
+            self.cfg.clone(),
+            self.env.clone(),
+        ))
     }
 
     /// The shared state of a namespace, whether or not that exists. Concurrent
