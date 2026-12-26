@@ -20,7 +20,7 @@ use coldseek_core::{
     types::normalized,
 };
 use coldseek_storage::TracedReader;
-use coldseek_text::{CorpusStats, score_docs, tokenize};
+use coldseek_text::{CorpusStats, tokenize};
 use coldseek_vector::{SearchParams, dot};
 use futures::future::try_join_all;
 use roaring::RoaringBitmap;
@@ -115,8 +115,8 @@ async fn run(
     trips_before: u32,
 ) -> Result<Found> {
     let allow: Vec<Option<RoaringBitmap>> = snap.segments.iter().map(|s| allowed(s, req.filter.as_ref())).collect();
-    let tail: Vec<&Document> =
-        snap.tail_docs().filter(|d| req.filter.as_ref().is_none_or(|f| f.matches(&d.attrs))).collect();
+    let matches = |d: &Document| req.filter.as_ref().is_none_or(|f| f.matches(&d.attrs));
+    let tail: RoaringBitmap = (0u32..).zip(snap.tail_docs()).filter(|(_, d)| matches(d)).map(|(i, _)| i).collect();
     let depth = if req.mode == Mode::Hybrid { req.k.max(FUSION_DEPTH) } else { req.k };
 
     let vectors = async {
@@ -139,7 +139,7 @@ async fn run(
         Mode::Hybrid => coldseek_text::fuse(&[keys(&vectors), keys(&text)]),
     };
     let top = &ranked[..ranked.len().min(req.k)];
-    let docs = fetch(snap, &tail, top, &reader.stage(trips_before + 3, "docs")).await.map_err(replaced)?;
+    let docs = fetch(snap, top, &reader.stage(trips_before + 3, "docs")).await.map_err(replaced)?;
     let (vector_ranks, text_ranks) = (ranks(&vectors), ranks(&text));
     let hits = top
         .iter()
@@ -154,7 +154,7 @@ async fn run(
             text_rank: text_ranks.get(key).copied(),
         })
         .collect();
-    Ok(Found { hits, vectors_scanned: scanned, wal_docs: tail.len() as u64 })
+    Ok(Found { hits, vectors_scanned: scanned, wal_docs: tail.len() })
 }
 
 /// Rows a search may return, or `None` when that is all of them.
@@ -177,7 +177,7 @@ async fn by_vector(
     reader: &TracedReader,
     cfg: &EngineConfig,
     allow: &[Option<RoaringBitmap>],
-    tail: &[&Document],
+    tail: &RoaringBitmap,
     depth: usize,
     trips_before: u32,
 ) -> Result<(Vec<(Key, f32)>, u64)> {
@@ -192,7 +192,7 @@ async fn by_vector(
     }))
     .await?;
     let scanned = per_segment.iter().map(|h| h.scanned).sum();
-    let in_tail = tail.iter().enumerate().map(|(i, d)| ((TAIL, i as u32), dot(&query, &d.vector)));
+    let in_tail = tail.iter().map(|i| ((TAIL, i), dot(&query, &snap.tail_doc(i as usize).vector)));
     let indexed = per_segment.iter().enumerate().flat_map(|(s, h)| tag(s, &h.hits));
     Ok((best(indexed.chain(in_tail).collect(), depth), scanned))
 }
@@ -211,40 +211,35 @@ async fn by_text(
     query: &str,
     reader: &TracedReader,
     allow: &[Option<RoaringBitmap>],
-    tail: &[&Document],
+    tail: &RoaringBitmap,
     depth: usize,
 ) -> Result<Vec<(Key, f32)>> {
     let terms = tokenize(query);
-    // Every unindexed document counts, filtered out or not, exactly as every
-    // indexed one does. Otherwise a filter would change a document's score.
-    let all_tail: Vec<(&str, &str)> = snap.tail_docs().map(pair).collect();
-    let stats = snap
-        .segments
-        .iter()
-        .fold(CorpusStats::of_docs(&terms, &all_tail), |acc, s| acc.merge(&s.open.text.stats(&terms)));
+    let unindexed = snap.tail_text().await?;
+    // Every document counts, filtered out or not. Otherwise a filter would change
+    // the score of the documents that pass it.
+    let of_tail = unindexed.map(|t| t.index.stats(&terms)).unwrap_or_default();
+    let stats = snap.segments.iter().fold(of_tail, |acc: CorpusStats, s| acc.merge(&s.open.text.stats(&terms)));
     let per_segment = try_join_all(
         snap.segments.iter().zip(allow).map(|(s, a)| s.open.text.search(reader, &terms, &stats, depth, a.as_ref())),
     )
     .await?;
-    let pairs: Vec<(&str, &str)> = tail.iter().map(|d| pair(d)).collect();
-    let in_tail = score_docs(&terms, &stats, &pairs);
-    let matching = in_tail.iter().filter(|h| h.score > 0.0).map(|h| ((TAIL, h.row), h.score));
+    let in_tail = match unindexed {
+        Some(t) => t.index.search(&t.file, &terms, &stats, depth, Some(tail)).await?,
+        None => Vec::new(),
+    };
+    let in_tail = in_tail.iter().map(|h| ((TAIL, h.row), h.score));
     let indexed = per_segment.iter().enumerate().flat_map(|(s, hits)| tag(s, hits));
-    Ok(best(indexed.chain(matching).collect(), depth))
+    Ok(best(indexed.chain(in_tail).collect(), depth))
 }
 
-async fn fetch(
-    snap: &Snapshot,
-    tail: &[&Document],
-    top: &[(Key, f32)],
-    reader: &TracedReader,
-) -> Result<Vec<StoredDoc>> {
+async fn fetch(snap: &Snapshot, top: &[(Key, f32)], reader: &TracedReader) -> Result<Vec<StoredDoc>> {
     // Ordered, so that the same query makes its requests in the same order.
     let mut rows: BTreeMap<u32, Vec<(usize, u32)>> = BTreeMap::new();
     let mut out: Vec<Option<StoredDoc>> = vec![None; top.len()];
     for (i, ((segment, row), _)) in top.iter().enumerate() {
         if *segment == TAIL {
-            out[i] = Some(stored(tail[*row as usize]));
+            out[i] = Some(stored(snap.tail_doc(*row as usize)));
         } else {
             rows.entry(*segment).or_default().push((i, *row));
         }
@@ -263,10 +258,6 @@ async fn fetch(
 
 pub fn stored(d: &Document) -> StoredDoc {
     StoredDoc { id: d.id.clone(), title: d.title.clone(), text: d.text.clone(), attrs: d.attrs.clone() }
-}
-
-fn pair(d: &Document) -> (&str, &str) {
-    (d.title.as_str(), d.text.as_str())
 }
 
 fn tag(segment: usize, hits: &[ScoredRow]) -> impl Iterator<Item = (Key, f32)> {

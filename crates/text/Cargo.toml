@@ -13,9 +13,9 @@ workspace = true
 coldseek-core.workspace = true
 bytes.workspace = true
 crc32fast.workspace = true
-futures.workspace = true
 roaring.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
 tokio.workspace = true
+serde_json.workspace = true
