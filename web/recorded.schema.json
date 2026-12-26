@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "recorded.json",
+  "description": "A real search, shown while the server is waking up. Made by tools/record.mjs from a running server, never written by hand.",
+  "type": "object",
+  "required": ["schema", "recorded_at", "setup", "request", "runs"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": 1 },
+    "recorded_at": { "type": "string", "format": "date-time" },
+    "setup": {
+      "type": "string",
+      "description": "Where it ran. The page shows this after the words 'run on'."
+    },
+    "request": {
+      "type": "object",
+      "description": "The search request without `fresh`, which differs between the runs.",
+      "required": ["query", "mode"],
+      "properties": {
+        "query": { "type": "string", "minLength": 1 },
+        "mode": { "enum": ["hybrid", "vector", "text"] },
+        "k": { "type": "integer" },
+        "filter": { "type": ["object", "null"] },
+        "probes": { "type": ["integer", "null"] }
+      }
+    },
+    "runs": {
+      "type": "array",
+      "description": "The same search with and without the cache.",
+      "minItems": 1,
+      "maxItems": 2,
+      "items": {
+        "type": "object",
+        "required": ["fresh", "client_ms", "response"],
+        "additionalProperties": false,
+        "properties": {
+          "fresh": { "type": "boolean" },
+          "client_ms": { "type": "number", "minimum": 0 },
+          "response": {
+            "type": "object",
+            "description": "The reply of POST /v1/ns/{ns}/search, unchanged.",
+            "required": ["hits", "trace", "embed_us"]
+          }
+        }
+      }
+    }
+  }
+}
