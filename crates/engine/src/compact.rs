@@ -40,7 +40,7 @@ struct Plan<'a> {
 
 pub async fn compact(state: &NamespaceState) -> Result<CompactReport> {
     let _one_at_a_time = state.compacting.lock().await;
-    let snap = state.refresh(state.ticket()).await?;
+    let snap = state.latest().await?;
     let plan = plan(&snap, state);
     if snap.entries.is_empty() && plan.merge.is_empty() {
         return Ok(CompactReport::default());

@@ -9,7 +9,7 @@ const MAX_DEPTH: usize = 8;
 const MAX_NODES: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Filter {
     /// Equal, or for a list attribute, contains.
     Eq {
@@ -107,6 +107,15 @@ mod tests {
     fn missing_attribute_matches_nothing_but_not_includes_it() {
         assert!(!cat("cs.DB").matches(&Attrs::new()));
         assert!(Filter::Not(Box::new(cat("cs.DB"))).matches(&Attrs::new()));
+    }
+
+    /// Ignoring `gt` would return papers that the caller asked to leave out.
+    #[test]
+    fn a_misspelled_field_is_an_error() {
+        let parse = |json| serde_json::from_str::<Filter>(json);
+        assert!(parse(r#"{"range":{"attr":"year","gte":2020}}"#).is_ok());
+        assert!(parse(r#"{"range":{"attr":"year","gt":2020}}"#).is_err());
+        assert!(parse(r#"{"eq":{"attr":"year","value":2020,"not":true}}"#).is_err());
     }
 
     #[test]

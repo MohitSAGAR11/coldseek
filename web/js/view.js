@@ -8,6 +8,7 @@ import { waterfall } from "./waterfall.js";
 /** Names for what the engine reads. Unknown stages are shown as they come. */
 const STAGES = {
   freshness: "Freshness check",
+  open: "Open the index",
   codes: "Vector codes",
   postings: "Keyword postings",
   rerank: "Rerank vectors",

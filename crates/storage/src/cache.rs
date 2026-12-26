@@ -91,8 +91,8 @@ impl BlockCache {
 
     /// A reader for one query. With `fresh`, it neither reads nor fills the cache.
     pub fn reader(&self, fresh: bool) -> TracedReader {
-        let query = Query { cache: self.clone(), fresh, started: Instant::now(), reads: Mutex::default() };
-        TracedReader { query: Arc::new(query), trip: 0, label: "".into() }
+        let query = Query { cache: self.clone(), started: Instant::now(), reads: Mutex::default() };
+        TracedReader { query: Arc::new(query), fresh, trip: 0, label: "".into() }
     }
 
     pub fn clear(&self) {
@@ -261,7 +261,6 @@ fn slice(data: &Bytes, span: &Range<u64>, block: &Range<u64>) -> Option<Bytes> {
 
 struct Query {
     cache: BlockCache,
-    fresh: bool,
     started: Instant,
     reads: Mutex<Vec<StorageRead>>,
 }
@@ -270,6 +269,7 @@ struct Query {
 #[derive(Clone)]
 pub struct TracedReader {
     query: Arc<Query>,
+    fresh: bool,
     trip: u32,
     label: Arc<str>,
 }
@@ -278,7 +278,37 @@ impl TracedReader {
     /// Reads through the returned reader are recorded under this label and trip.
     #[must_use]
     pub fn stage(&self, trip: u32, label: &str) -> Self {
-        Self { query: self.query.clone(), trip, label: label.into() }
+        Self { query: self.query.clone(), fresh: self.fresh, trip, label: label.into() }
+    }
+
+    /// Reads through the returned reader bypass the cache, in the same trace.
+    #[must_use]
+    pub fn uncached(&self) -> Self {
+        Self { fresh: true, ..self.clone() }
+    }
+
+    /// Time since the query began. Pass it to `record`.
+    pub fn elapsed(&self) -> Duration {
+        self.query.started.elapsed()
+    }
+
+    /// Adds requests that were made without this reader. With none, someone
+    /// else's were waited for, which counts as a cache hit.
+    pub fn record(&self, key: &str, requests: u32, since: Duration) {
+        self.push(key, requests, 0, u32::from(requests == 0), since);
+    }
+
+    fn push(&self, key: &str, requests: u32, bytes: u64, cache_hits: u32, since: Duration) {
+        lock(&self.query.reads).push(StorageRead {
+            trip: self.trip,
+            stage: self.label.to_string(),
+            key: key.into(),
+            requests,
+            bytes,
+            cache_hits,
+            start_us: micros(since),
+            took_us: micros(self.elapsed().saturating_sub(since)),
+        });
     }
 
     /// One entry per `read_ranges` call that has finished, in order of trip and
@@ -298,10 +328,10 @@ impl BlobReader for TracedReader {
         if let Some(r) = ranges.iter().find(|r| r.start > r.end) {
             return Err(Error::corrupt(format!("reversed range {r:?} of {key}")));
         }
-        let start = self.query.started.elapsed();
+        let since = self.elapsed();
         let (object, wanted): (Arc<str>, Vec<_>) =
             (key.into(), ranges.iter().filter(|r| !r.is_empty()).cloned().collect());
-        let plan = match self.query.fresh {
+        let plan = match self.fresh {
             true => self.query.cache.plan_fresh(&object, &wanted),
             false => self.query.cache.plan(&object, &wanted),
         };
@@ -311,16 +341,7 @@ impl BlobReader for TracedReader {
         let mut blocks =
             join_all(plan.sources.into_iter().zip(&wanted).map(|(s, r)| receive(key, s, r))).await.into_iter();
         let bytes = fetched.iter().filter_map(|f| f.data.as_ref().ok()).map(|d| d.len() as u64).sum();
-        lock(&self.query.reads).push(StorageRead {
-            trip: self.trip,
-            stage: self.label.to_string(),
-            key: key.into(),
-            requests: fetched.iter().map(|f| f.requests).sum(),
-            bytes,
-            cache_hits: plan.cache_hits,
-            start_us: micros(start),
-            took_us: micros(self.query.started.elapsed() - start),
-        });
+        self.push(key, fetched.iter().map(|f| f.requests).sum(), bytes, plan.cache_hits, since);
         let mut next = || blocks.next().unwrap_or_else(|| Err(Error::corrupt("reader returned no data")));
         ranges.iter().map(|r| if r.is_empty() { Ok(Bytes::new()) } else { next() }).collect()
     }

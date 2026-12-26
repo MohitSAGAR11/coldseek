@@ -206,6 +206,8 @@ async fn a_cold_query_takes_at_most_three_round_trips_and_a_repeat_reads_nothing
         probes: None,
         fresh,
     };
+    // Opens the namespace, which takes steps of its own. See tests/trace.rs.
+    e.stats(&ns()).await.unwrap();
     let cold = e.search(&ns(), hybrid(true)).await.unwrap();
     assert_eq!(cold.hits[0].id, "doc-42");
     assert_eq!((cold.hits[0].vector_rank, cold.hits[0].text_rank), (Some(1), Some(1)));

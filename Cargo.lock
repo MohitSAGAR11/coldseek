@@ -444,6 +444,7 @@ dependencies = [
  "proptest",
  "rmp-serde",
  "serde",
+ "serde_json",
  "thiserror",
  "tokio",
 ]

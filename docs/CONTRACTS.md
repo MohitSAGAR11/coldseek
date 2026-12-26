@@ -35,8 +35,13 @@ say so in your report and explain why, because other people are coding against i
 
 ## Round trips
 
-Opening a namespace takes 2: the manifest, then all hot regions at once. After that a
-cold query takes at most 3: codes + postings, then rerank vectors, then documents.
+Opening a namespace takes 4 steps, more if the log is long: the manifest, the log, the
+manifest again (to prove nothing was trimmed meanwhile), then all hot regions at once.
+
+After that a cold query takes at most 3: codes + postings, then rerank vectors, then
+documents. The freshness check runs beside it and takes 2 (manifest and log together,
+then the manifest again), so a query answered from the cache still waits for 2 steps and
+costs 4 requests. If something changed, the search runs again after the check.
 
 ## HTTP API
 

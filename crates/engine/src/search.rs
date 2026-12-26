@@ -8,7 +8,11 @@
 //! nothing changed and the result stands. Otherwise it is thrown away and the
 //! search runs again on the new view.
 
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+    time::Instant,
+};
 
 use coldseek_core::{
     Document, Filter, Result, ScoredRow,
@@ -31,6 +35,8 @@ use crate::{
 /// Candidates each ranking contributes to a hybrid result.
 const FUSION_DEPTH: usize = 60;
 const TRIPS: u32 = 3;
+/// Trips used by `NamespaceState::refresh` to find and open the indexes.
+const OPEN_TRIPS: u32 = 2;
 /// Stands in for a segment number when a hit comes from the WAL tail.
 const TAIL: u32 = u32::MAX;
 
@@ -49,58 +55,41 @@ pub async fn search(state: &NamespaceState, req: SearchRequest) -> Result<Search
     let started = Instant::now();
     let reader = state.cache.reader(req.fresh);
 
-    let mut check = None;
-    let found = match state.cached() {
-        None => run(&*state.refresh(arrived).await?, &req, &reader, &state.cfg, 0).await?,
+    // Steps taken before the search that counts, and those running beside it.
+    let (found, before, beside) = match state.cached() {
+        None => {
+            let latest = state.refresh(arrived, &reader).await?;
+            (run(&latest.snapshot, &req, &reader, &state.cfg, OPEN_TRIPS).await?, (OPEN_TRIPS, latest.steps), 0)
+        }
         Some(known) => {
-            let refresh = async {
-                let from = started.elapsed();
-                let latest = state.refresh(arrived).await;
-                (latest, from, started.elapsed())
-            };
-            let (speculative, (latest, from, to)) = futures::join!(run(&known, &req, &reader, &state.cfg, 0), refresh);
+            let speculative = run(&known, &req, &reader, &state.cfg, 0);
+            let (speculative, latest) = futures::join!(speculative, state.refresh(arrived, &reader));
             let latest = latest?;
-            check = Some(freshness_read(state, from.as_micros() as u64, to.as_micros() as u64));
-            if Arc::ptr_eq(&known, &latest) {
-                speculative?
+            if Arc::ptr_eq(&known, &latest.snapshot) {
+                (speculative?, (0, 0), latest.steps)
             } else {
-                run(&latest, &req, &reader, &state.cfg, TRIPS).await?
+                (run(&latest.snapshot, &req, &reader, &state.cfg, TRIPS).await?, (TRIPS, latest.steps), 0)
             }
         }
     };
-
-    let mut reads = reader.reads();
-    reads.extend(check);
-    reads.sort_by_key(|r| (r.trip, r.start_us));
-    Ok(SearchResponse { hits: found.hits, trace: trace(reads, started, found.vectors_scanned, found.wal_docs) })
-}
-
-/// The check runs beside trip 1. It reads the manifest, probes the next log
-/// position, and confirms that position was never trimmed.
-fn freshness_read(state: &NamespaceState, start_us: u64, end_us: u64) -> StorageRead {
-    StorageRead {
-        trip: 1,
-        stage: "freshness".into(),
-        key: state.ns.manifest(),
-        requests: 3,
-        bytes: 0,
-        cache_hits: 0,
-        start_us,
-        took_us: end_us.saturating_sub(start_us),
-    }
-}
-
-fn trace(reads: Vec<StorageRead>, started: Instant, vectors_scanned: u64, wal_docs_scanned: u64) -> QueryTrace {
-    let mut trips: Vec<u32> = reads.iter().filter(|r| r.requests > 0).map(|r| r.trip).collect();
-    trips.dedup();
-    QueryTrace {
+    let reads = reader.reads();
+    let round_trips = before.1 + beside.max(own_trips(&reads, before.0));
+    let trace = QueryTrace {
         total_us: started.elapsed().as_micros() as u64,
-        round_trips: trips.len() as u32,
+        round_trips,
         bytes_fetched: reads.iter().map(|r| r.bytes).sum(),
         reads,
-        vectors_scanned,
-        wal_docs_scanned,
-    }
+        vectors_scanned: found.vectors_scanned,
+        wal_docs_scanned: found.wal_docs,
+    };
+    Ok(SearchResponse { hits: found.hits, trace })
+}
+
+/// Trips after `offset` in which the search itself had to go to storage.
+fn own_trips(reads: &[StorageRead], offset: u32) -> u32 {
+    let own = |r: &&StorageRead| r.trip > offset && r.requests > 0 && !matches!(&*r.stage, "freshness" | "open");
+    let trips: BTreeSet<u32> = reads.iter().filter(own).map(|r| r.trip).collect();
+    trips.len() as u32
 }
 
 async fn run(
