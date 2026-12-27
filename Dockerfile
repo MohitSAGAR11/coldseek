@@ -37,8 +37,9 @@ COPY --from=model /model /model
 COPY --from=build /src/target/release/coldseek-server /coldseek-server
 ENV COLDSEEK_MODEL_DIR=/model
 # glibc gives threads heaps of their own, up to 8 per CPU, and memory freed in one
-# is of no use to the others. With its default, 8 heavy searches at once took a server on 100,000 papers to
-# 454 MB in 3 minutes and still rising. With two heaps it stayed at 259 MB.
+# is of no use to the others. With its default, 8 heavy searches at once took a
+# server on 100,000 papers to 454 MB in 3 minutes and still rising. With two heaps
+# it stayed at 259 MB.
 ENV MALLOC_ARENA_MAX=2
 EXPOSE 8080
 ENTRYPOINT ["/coldseek-server"]

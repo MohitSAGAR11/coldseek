@@ -7,6 +7,7 @@
 Needs Docker with cgroup v2 and nothing outside the standard library. The store is
 only read. It is copied into a temporary Docker volume first, because folders
 shared from Windows or macOS are far slower than a real disk; --bind skips that.
+For a large store, copy it once yourself and pass --store volume:NAME.
 
 How it gets past the server's limits, which stay as they ship:
   * Limits per visitor: every request names a different visitor in
@@ -43,6 +44,8 @@ from typing import Any, NamedTuple, Self
 WATCHER_IMAGE = "alpine:3.23"
 TAG = f"coldseek-measure-{os.getpid()}"
 VOLUME = f"{TAG}-store"
+# Before a store that is a Docker volume already, and not a folder.
+VOLUME_PREFIX = "volume:"
 # Marks every container this run makes, so that none is left behind.
 LABEL = f"coldseek-measure={os.getpid()}"
 START_LIMIT_S = 180
@@ -128,7 +131,9 @@ class Server:
 
     def __enter__(self) -> Self:
         o = self.options
-        source = str(Path(o.store).resolve()) if o.bind else VOLUME
+        source = o.store.removeprefix(VOLUME_PREFIX)
+        if source == o.store:
+            source = str(Path(o.store).resolve()) if o.bind else VOLUME
         docker(
             "create", "--name", self.name, "--label", LABEL,
             f"--memory={o.memory}", f"--memory-swap={o.memory}", f"--cpus={o.cpus}",
@@ -379,7 +384,7 @@ def clean_up() -> None:
 def parse_options() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--image", required=True)
-    parser.add_argument("--store", required=True, help="folder that holds ns/<namespace>/manifest.json")
+    parser.add_argument("--store", required=True, help="folder that holds ns/<namespace>/manifest.json, or volume:NAME")
     parser.add_argument("--queries", required=True, help='one {"query": "..."} per line')
     parser.add_argument("--namespace", default="arxiv")
     parser.add_argument("--memory", default="512m")
@@ -394,7 +399,8 @@ def parse_options() -> argparse.Namespace:
     parser.add_argument("--only", choices=["starts", "latency", "typical", "heaviest", "filling"], help="run one part")
     parser.add_argument("--out", help="write the results here as JSON")
     options = parser.parse_args()
-    if not (Path(options.store) / "ns" / options.namespace / "manifest.json").is_file():
+    in_volume = options.store.startswith(VOLUME_PREFIX)
+    if not in_volume and not (Path(options.store) / "ns" / options.namespace / "manifest.json").is_file():
         parser.error(f"{options.store} has no namespace {options.namespace}")
     return options
 
@@ -421,7 +427,7 @@ def main() -> None:
         "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     try:
-        if not options.bind:
+        if not options.bind and not options.store.startswith(VOLUME_PREFIX):
             copy_store(options)
         for name, measure in parts.items():
             if options.only in (None, name):
