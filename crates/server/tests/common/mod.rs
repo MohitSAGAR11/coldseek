@@ -52,6 +52,11 @@ pub enum Behave {
 pub const TRACED: u32 = 7;
 pub const METERED: u64 = 9;
 
+/// As long as real ones, so that replies are worth compressing.
+pub fn long_text() -> String {
+    "An abstract. ".repeat(80)
+}
+
 pub struct FakeEngine {
     behave: Behave,
     storage_reads: Counter,
@@ -88,7 +93,7 @@ fn hit() -> SearchHit {
         id: "2401.00001".into(),
         score: 0.5,
         title: "Cold storage".into(),
-        text: "An abstract.".into(),
+        text: long_text(),
         attrs: Attrs::from([
             ("year".into(), AttrValue::Int(2024)),
             ("categories".into(), AttrValue::List(vec!["cs.DB".into()])),

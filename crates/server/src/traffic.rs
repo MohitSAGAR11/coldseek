@@ -8,9 +8,12 @@ const INTERFACES: &str = "/proc/net/dev";
 /// Position of the bytes sent among the numbers of one interface.
 const SENT_COLUMN: usize = 8;
 
-/// What reading one block or range sends, from container measurements over TLS. It
-/// prices searches per visitor, and stands in where the kernel can't be asked.
-pub const SENT_PER_READ: u64 = 1_100;
+/// What one read from object storage sends: a signed request, and acknowledgements
+/// of what comes back. Measured in a container with storage behind TLS, on a million
+/// papers: 850 to 1,300 bytes, depending on how much the network card gathers before
+/// Linux acknowledges it. This prices searches per visitor, and stands in where the
+/// kernel can't be asked.
+pub const SENT_PER_READ: u64 = 1_300;
 /// Status line, headers and packet overhead of one reply.
 pub const SENT_PER_REPLY: u64 = 700;
 

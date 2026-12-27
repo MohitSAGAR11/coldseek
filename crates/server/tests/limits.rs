@@ -165,7 +165,7 @@ fn a_visitor_can_try_the_demo_but_not_use_it_up() {
     assert!(sent.burst / new_search >= 30, "{}", sent.burst / new_search);
     let all_day = sent.burst + sent.per_minute * 24 * 60;
     let shared = limits.per_month.bytes / 8;
-    assert!(all_day <= shared / 2, "{all_day} of {shared}");
+    assert!(all_day <= shared / 4, "{all_day} of {shared}");
 }
 
 #[tokio::test]

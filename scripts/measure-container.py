@@ -4,27 +4,29 @@
     python scripts/measure-container.py --image coldseek:dev \\
         --store data/store-100k --queries data/prepared/papers-100k.queries.jsonl
 
-Needs Docker with cgroup v2 and nothing outside the standard library. The store is
-only read. It is copied into a temporary Docker volume first, because folders
-shared from Windows or macOS are far slower than a real disk; --bind skips that.
-For a large store, copy it once yourself and pass --store volume:NAME.
+Needs Docker with cgroup v2 and nothing outside the standard library. The index is
+mounted read-only, and what the server writes beside it is thrown away. A folder is
+copied into a temporary Docker volume first, because folders shared from Windows or
+macOS are far slower than a real disk; --bind skips that. For a large store, copy it
+once yourself and pass --store volume:NAME.
 
 How it gets past the server's limits, which stay as they ship:
   * Limits per visitor: every request names a different visitor in
     X-Forwarded-For. That works only because nothing sits in front of the
     container here. A hosting proxy appends the real address, and the server
     reads the list from that end.
-  * The storage budget: its monthly number is an ordinary setting, raised here.
+  * The monthly budget: its two numbers are ordinary settings, raised here.
 
 The cache fills slowly on a tenth of a CPU. To see the most memory the server ever
 uses, run `--only filling` with a larger --cpus.
 
-What it can't show: the time real object storage takes to answer, and the memory
-its TLS connections use. The store here is a local disk.
+What it can't show: the time real object storage takes to answer, and what its TLS
+connections use in memory and send. The store here is a local disk.
 """
 
 import argparse
 import http.client
+import itertools
 import json
 import math
 import os
@@ -35,9 +37,9 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from itertools import pairwise
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, NamedTuple, Self
 
@@ -54,14 +56,16 @@ REQUEST_LIMIT_S = 60
 # Render gives a health check this long to answer.
 HEALTH_LIMIT_S = 5
 HEALTH_EVERY_S = 0.5
-UNLIMITED_READS = 10**12
+UNLIMITED = 10**15
+# What makes a guest's search cost the most storage requests, as far as measured.
+DEAREST_FILTER = {"eq": {"attr": "year", "value": 2015}}
 
 Report = dict[str, Any]
 
 
 class Answer(NamedTuple):
-    status: int | None
-    """None if the connection failed or timed out."""
+    status: str
+    """The HTTP status, or the error if the connection failed or timed out."""
     took_ms: float
     trace: Report | None = None
 
@@ -131,16 +135,21 @@ class Server:
 
     def __enter__(self) -> Self:
         o = self.options
-        source = o.store.removeprefix(VOLUME_PREFIX)
-        if source == o.store:
-            source = str(Path(o.store).resolve()) if o.bind else VOLUME
+        if o.bind:
+            index = f"type=bind,source={Path(o.store).resolve() / 'ns'}"
+        else:
+            volume = o.store.removeprefix(VOLUME_PREFIX) if o.store.startswith(VOLUME_PREFIX) else VOLUME
+            index = f"type=volume,volume-subpath=ns,source={volume}"
         docker(
             "create", "--name", self.name, "--label", LABEL,
             f"--memory={o.memory}", f"--memory-swap={o.memory}", f"--cpus={o.cpus}",
-            "--volume", f"{source}:/store:ro",
+            # The budget's ledger goes next to the index.
+            "--mount", "type=tmpfs,destination=/store,tmpfs-mode=1777",
+            "--mount", f"{index},destination=/store/ns,readonly",
             "--env", "COLDSEEK_STORE=local:/store",
             "--env", f"COLDSEEK_NAMESPACE={o.namespace}",
-            "--env", f"COLDSEEK_STORAGE_READS_PER_MONTH={UNLIMITED_READS}",
+            "--env", f"COLDSEEK_STORAGE_READS_PER_MONTH={UNLIMITED}",
+            "--env", f"COLDSEEK_BYTES_SENT_PER_MONTH={UNLIMITED}",
             *(part for setting in o.env for part in ("--env", setting)),
             "--publish", f"127.0.0.1:{o.port}:8080",
             o.image,
@@ -198,10 +207,10 @@ class Server:
         path = f"/v1/ns/{self.options.namespace}/search"
         try:
             status, body = self.request("POST", path, {"query": query, **settings}, REQUEST_LIMIT_S)
-        except (OSError, http.client.HTTPException):
-            return Answer(None, (time.monotonic() - started) * 1000)
+        except (OSError, http.client.HTTPException) as error:
+            return Answer(repr(error), (time.monotonic() - started) * 1000)
         took_ms = (time.monotonic() - started) * 1000
-        return Answer(status, took_ms, json.loads(body)["trace"] if status == 200 else None)
+        return Answer(str(status), took_ms, json.loads(body)["trace"] if status == 200 else None)
 
     def state(self) -> Report:
         return json.loads(docker("inspect", "--format", "{{json .State}}", self.name))
@@ -247,6 +256,7 @@ class Watcher:
             # The process's own memory. This is what gets a container killed.
             "peak_anonymous_mb": megabytes(max(samples, default=0)),
             "peak_resident_mb": megabytes(after.get("resident_peak_kb", 0) * 1024),
+            "anonymous_after_opening_mb": megabytes(samples[0]) if samples else None,
             # Quarter by quarter, to show whether it was still growing at the end.
             "anonymous_over_time_mb": [megabytes(samples[len(samples) * i // 4 - 1]) for i in (1, 2, 3, 4) if samples],
             "samples": len(samples),
@@ -256,7 +266,7 @@ class Watcher:
             "cpu_periods_throttled": f"{used.get('cpu_nr_throttled')} of {used.get('cpu_nr_periods')}",
             # The watcher has no limits of its own. If it was held up for long, so was
             # the whole machine, and slow answers say little about the server.
-            "longest_gap_between_samples_s": round(max((b - a for a, b in pairwise(times)), default=0), 2),
+            "longest_gap_between_samples_s": round(max((b - a for a, b in itertools.pairwise(times)), default=0), 2),
         }
 
 
@@ -287,7 +297,7 @@ def measure_starts(options: argparse.Namespace, queries: Sequence[str]) -> list[
 def summarize(answers: Sequence[Answer], seconds: float | None = None) -> Report:
     answered = [answer for answer in answers if answer.trace]
     summary = {
-        "statuses": dict(Counter(str(answer.status) for answer in answers)),
+        "statuses": dict(Counter(answer.status for answer in answers)),
         "client_ms": spread([answer.took_ms for answer in answered]),
         "server_ms": spread([answer.trace["total_us"] / 1000 for answer in answered]),
         "storage_requests": spread([answer.storage_requests for answer in answered], 0),
@@ -301,10 +311,12 @@ def measure_latency(options: argparse.Namespace, queries: Sequence[str]) -> Repo
     """One search at a time."""
     chosen = queries[: options.searches]
     with Server(options, "latency") as server:
-        first = [server.search(query) for query in chosen]
-        warm = [server.search(query) for query in chosen]
+        server.wait_until_opened()
+        # Repeated at once, because the cache of a large index soon drops old blocks.
+        pairs = [(server.search(query), server.search(query)) for query in chosen]
         fresh = [server.search(query, fresh=True) for query in chosen]
-    return {"new_query": summarize(first), "repeated_query": summarize(warm), "cache_bypassed": summarize(fresh)}
+    first, again = zip(*pairs, strict=True)
+    return {"new_query": summarize(first), "repeated_query": summarize(again), "cache_bypassed": summarize(fresh)}
 
 
 def typical(i: int) -> Report:
@@ -312,50 +324,41 @@ def typical(i: int) -> Report:
 
 
 def heaviest(_: int) -> Report:
-    return {"k": 100, "probes": 128, "fresh": True}
+    """The most that a visitor without the admin token may ask for."""
+    return {"k": 20, "probes": 128, "fresh": True, "filter": DEAREST_FILTER}
 
 
 def filling(i: int) -> Report:
     """Half fill the block cache, half bypass it and hold large buffers of their own."""
-    return {"k": 100, "probes": 128, "fresh": i % 2 == 1}
+    return {"k": 20, "probes": 128, "fresh": i % 2 == 1}
 
 
 def measure_load(
     options: argparse.Namespace, queries: Sequence[str], name: str, settings: Callable[[int], Report]
 ) -> Report:
-    """`clients` searches at once, while something else keeps checking health."""
-    results: list[Answer] = []
-    checks: list[Check] = []
-    stop = threading.Event()
+    """`clients` searches at once, once the namespace is open."""
 
-    def check_health(server: Server) -> None:
-        while not stop.wait(HEALTH_EVERY_S):
-            checks.append(server.health())
+    def search(server: Server, client: int, until: float) -> list[Answer]:
+        answers = []
+        for i in itertools.count():
+            if time.monotonic() >= until:
+                return answers
+            query = queries[(client + i * options.clients) % len(queries)]
+            answers.append(server.search(query, **settings(i + client)))
 
-    def search(server: Server, client: int, until: float) -> None:
-        i = client
-        while time.monotonic() < until:
-            results.append(server.search(queries[i % len(queries)], **settings(i // options.clients + client)))
-            i += options.clients
-
-    with Server(options, name) as server, Watcher(server) as watcher:
-        checker = threading.Thread(target=check_health, args=(server,))
-        checker.start()
-        started = time.monotonic()
-        try:
-            with ThreadPoolExecutor(options.clients) as pool:
-                until = started + options.load_seconds
-                for done in [pool.submit(search, server, client, until) for client in range(options.clients)]:
-                    done.result()
-        finally:
-            stop.set()
-            checker.join()
-        seconds = time.monotonic() - started
-        memory, state = watcher.report(), server.state()
+    with Server(options, name) as server:
+        server.wait_until_opened()
+        with Watcher(server) as watcher, health_checks(server) as checks, ThreadPoolExecutor(options.clients) as pool:
+            started = time.monotonic()
+            until = started + options.load_seconds
+            running = [pool.submit(search, server, client, until) for client in range(options.clients)]
+            answers = [answer for client in running for answer in client.result()]
+            seconds = time.monotonic() - started
+            memory, state = watcher.report(), server.state()
     return {
         "clients": options.clients,
         "seconds": round(seconds, 1),
-        **summarize(results, seconds),
+        **summarize(answers, seconds),
         "memory": memory,
         "health_checks": {
             "sent": len(checks),
@@ -365,6 +368,25 @@ def measure_load(
         "still_running": state["Running"],
         "killed_for_memory": state["OOMKilled"],
     }
+
+
+@contextmanager
+def health_checks(server: Server) -> Iterator[list[Check]]:
+    """Keeps checking health in the background, as a hosting platform does."""
+    checks: list[Check] = []
+    stop = threading.Event()
+
+    def keep_checking() -> None:
+        while not stop.wait(HEALTH_EVERY_S):
+            checks.append(server.health())
+
+    checker = threading.Thread(target=keep_checking)
+    checker.start()
+    try:
+        yield checks
+    finally:
+        stop.set()
+        checker.join()
 
 
 def copy_store(options: argparse.Namespace) -> None:
@@ -394,7 +416,7 @@ def parse_options() -> argparse.Namespace:
     parser.add_argument("--searches", type=int, default=300, help="of each kind, one at a time")
     parser.add_argument("--clients", type=int, default=8, help="searches running at once under load")
     parser.add_argument("--load-seconds", type=int, default=60)
-    parser.add_argument("--bind", action="store_true", help="mount the store itself, without copying it")
+    parser.add_argument("--bind", action="store_true", help="mount the folder itself, without copying it")
     parser.add_argument("--env", action="append", default=[], metavar="NAME=VALUE", help="for the server")
     parser.add_argument("--only", choices=["starts", "latency", "typical", "heaviest", "filling"], help="run one part")
     parser.add_argument("--out", help="write the results here as JSON")

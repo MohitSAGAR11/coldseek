@@ -207,11 +207,12 @@ async fn bytes_nobody_asked_for_are_written_down_too() {
 #[tokio::test]
 async fn a_busy_day_needs_few_writes() {
     let bucket = Arc::new(Flaky::default());
-    let world = World { bucket: bucket.clone(), ..World::new("2026-12-01T10:00", reads(8_000_000)) };
+    let caps = Usage { reads: 8_000_000, bytes: 3_000_000_000 };
+    let world = World { bucket: bucket.clone(), ..World::new("2026-12-01T10:00", caps) };
     let (used, _) = world.start().exhaust(&world, 60).await;
-    assert!(used >= 1_000_000);
+    assert!(used * SENT_PER_READ >= caps.bytes / 8);
     let writes = bucket.writes.load(Ordering::SeqCst);
-    assert!((5..=70).contains(&writes), "{writes}");
+    assert!((5..=30).contains(&writes), "{writes}");
 }
 
 #[tokio::test]

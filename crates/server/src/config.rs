@@ -75,8 +75,9 @@ impl Default for Limits {
                 any: Rate { burst: 60, per_minute: 300 },
                 search: Rate { burst: 20, per_minute: 30 },
                 fresh: Rate { burst: 5, per_minute: 6 },
-                // About 30 different searches at once and one more a minute.
-                sent: SentRate { burst: 3_000_000, per_minute: 100_000 },
+                // About 30 different searches at once, then two in three minutes. An
+                // address that never stops gets a quarter of the day's share.
+                sent: SentRate { burst: 3_000_000, per_minute: 60_000 },
             },
             // Cloudflare R2 has 10 million reads a month for free, and Render 5 GB
             // of bytes sent, for all services of an account together.

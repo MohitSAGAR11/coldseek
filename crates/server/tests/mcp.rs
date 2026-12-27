@@ -5,7 +5,7 @@ mod common;
 use axum::http::{Method, StatusCode};
 use coldseek_core::{AttrValue, Error, Filter};
 use coldseek_server::rate_limit::Rate;
-use common::{App, Behave, Reply, SECRET, app, app_with, request, with_header};
+use common::{App, Behave, Reply, SECRET, app, app_with, long_text, request, with_header};
 use serde_json::{Value, json};
 
 async fn post(app: &App, body: String) -> Reply {
@@ -76,7 +76,7 @@ async fn the_tool_returns_papers_with_links() {
     assert_eq!(reply["result"]["isError"], false);
     let paper = &reply["result"]["structuredContent"]["papers"][0];
     let expected = json!({"id": "2401.00001", "url": "https://arxiv.org/abs/2401.00001", "title": "Cold storage",
-        "abstract": "An abstract.", "year": 2024, "categories": ["cs.DB"], "score": 0.5});
+        "abstract": long_text(), "year": 2024, "categories": ["cs.DB"], "score": 0.5});
     assert_eq!(*paper, expected);
     let searches = app.engine.searches.lock().unwrap();
     assert_eq!((searches[0].0.as_str(), searches[0].1.k), ("arxiv", 5));

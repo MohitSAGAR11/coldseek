@@ -2,20 +2,27 @@
 
 mod common;
 
-use std::{io, time::Duration};
+use std::{
+    io::{self, Read},
+    time::Duration,
+};
 
-use axum::http::{Method, StatusCode};
+use axum::{
+    body::to_bytes,
+    http::{Method, StatusCode},
+};
 use coldseek_server::{
     Config,
     serve::{Connections, serve},
 };
 use common::{App, Behave, app, app_with, request, with_header};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::oneshot,
 };
+use tower::ServiceExt;
 
 const PAGE: &str = "https://coldseek.example";
 const SEARCH: &str = "/v1/ns/arxiv/search";
@@ -61,6 +68,28 @@ async fn a_preflight_allows_searching_but_not_writing() {
     assert!(methods.contains("POST") && !methods.contains("DELETE"), "{methods}");
     assert_eq!(reply.header("access-control-allow-headers"), Some("content-type"));
     assert_eq!(reply.header("access-control-allow-credentials"), None);
+}
+
+/// Bytes sent are what the free plan runs out of first, and browsers accept gzip.
+#[tokio::test]
+async fn long_replies_are_compressed_for_whoever_accepts_that() {
+    let app = app();
+    let ask = |request, encodings| app.router.clone().oneshot(with_header(request, "accept-encoding", encodings));
+    let search = || request(Method::POST, SEARCH, r#"{"query":"q","mode":"text"}"#);
+    let plain = app.send(search()).await;
+    assert!(plain.text.len() > 1_000 && plain.header("content-encoding").is_none(), "{}", plain.text.len());
+    assert_eq!(plain.header("vary"), Some("accept-encoding"));
+
+    let packed = ask(search(), "br, gzip").await.unwrap();
+    assert_eq!(packed.headers()["content-encoding"], "gzip");
+    let bytes = to_bytes(packed.into_body(), usize::MAX).await.unwrap();
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(&bytes[..]).read_to_string(&mut text).unwrap();
+    assert!(bytes.len() < text.len() / 2, "{} of {}", bytes.len(), text.len());
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["hits"], plain.json()["hits"]);
+
+    let short = ask(request(Method::GET, "/v1/ns/arxiv/stats", ""), "gzip").await.unwrap();
+    assert!(!short.headers().contains_key("content-encoding"), "it would hardly get shorter");
 }
 
 #[tokio::test]

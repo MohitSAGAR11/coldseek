@@ -11,7 +11,15 @@ use axum::{
     routing::{get, post, post_service},
 };
 use serde_json::json;
-use tower_http::{catch_panic::CatchPanicLayer, cors::CorsLayer};
+use tower_http::{
+    CompressionLevel,
+    catch_panic::CatchPanicLayer,
+    compression::{
+        CompressionLayer,
+        predicate::{NotForContentType, Predicate, SizeAbove},
+    },
+    cors::CorsLayer,
+};
 
 use crate::{
     auth, client_ip::ClientKey, config::Config, error::ApiError, mcp, metrics, rate_limit::Cost, search,
@@ -19,6 +27,8 @@ use crate::{
 };
 
 const PREFLIGHT_MAX_AGE: Duration = Duration::from_secs(3600);
+/// Shorter replies fit into one packet either way.
+const COMPRESS_FROM: u16 = 1_000;
 
 /// Expects a `ConnectInfo<SocketAddr>` on each request, as `serve::serve` adds.
 pub fn router(state: AppState, config: &Config) -> Router {
@@ -56,6 +66,7 @@ pub fn router(state: AppState, config: &Config) -> Router {
         })
         .layer(CatchPanicLayer::custom(panicked))
         .layer(middleware::from_fn_with_state(state.clone(), telemetry::record))
+        .layer(compression())
         .with_state(state);
     match &config.cors_origin {
         Some(origin) => app.layer(cors(origin.clone())),
@@ -71,6 +82,12 @@ async fn health(State(state): State<AppState>) -> Response {
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"status": "starting"}))).into_response()
     }
+}
+
+/// The fastest level, because a tenth of a CPU has to do it.
+fn compression() -> CompressionLayer<impl Predicate> {
+    let worth_it = SizeAbove::new(COMPRESS_FROM).and(NotForContentType::SSE);
+    CompressionLayer::new().quality(CompressionLevel::Fastest).compress_when(worth_it)
 }
 
 /// The page only reads, so writes and the `Authorization` header stay off limits

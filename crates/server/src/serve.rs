@@ -37,7 +37,8 @@ pub struct Connections {
     pub most: usize,
     /// The read buffer of one connection, which has to hold all headers.
     pub header_bytes: usize,
-    /// From the first byte of a request to the end of its headers.
+    /// From the first byte of a request to the end of its headers. For the first
+    /// request it starts when the connection opens.
     pub headers_within: Duration,
     /// Without a new request, or without reading the reply. Longer than proxies
     /// keep idle connections, or they would send requests into closed ones. Render
@@ -110,7 +111,9 @@ async fn connection(
     open: Watcher,
     _slot: OwnedSemaphorePermit,
 ) {
-    let (phase, watched) = watch::channel(Phase::Idle);
+    // A new connection has no reply to rest on. If it could wait as long as a kept
+    // one, a few silent ones would shut everybody else out for minutes.
+    let (phase, watched) = watch::channel(Phase::Headers);
     let phase = Arc::new(phase);
     let socket = TokioIo::new(Noticed { socket, phase: phase.clone() });
     let service = service_fn(move |mut request: Request<Incoming>| {
@@ -139,7 +142,7 @@ async fn connection(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    /// Waiting for a request, or for the client to read the last reply.
+    /// Waiting for another request, or for the client to read the last reply.
     Idle,
     Headers,
     /// The router has its own time limits.

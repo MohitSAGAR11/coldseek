@@ -75,11 +75,19 @@ async fn idle_connections_stay_for_a_while_and_then_close() {
     sleep(2 * HEADERS_WITHIN).await;
     kept.write_all(HEALTH).await.unwrap();
     assert!(reply(&mut kept).await.starts_with("HTTP/1.1 200"));
-    let silent = connect(address, b"").await;
-    let (kept, silent) = tokio::join!(closed_after(kept), closed_after(silent));
-    for lasted in [kept, silent] {
-        assert!(lasted > IDLE_FOR / 2 && lasted < 2 * IDLE_FOR, "{lasted:?}");
-    }
+    let lasted = closed_after(kept).await;
+    assert!(lasted > IDLE_FOR / 2 && lasted < 2 * IDLE_FOR, "{lasted:?}");
+}
+
+/// Or a few hundred of them would keep everyone else out for minutes.
+#[tokio::test]
+async fn a_connection_that_never_asks_for_anything_is_closed_soon() {
+    let address = start(Behave::Answer, 1).await;
+    let _silent = connect(address, b"").await;
+    let mut next = connect(address, HEALTH).await;
+    let started = Instant::now();
+    assert!(reply(&mut next).await.starts_with("HTTP/1.1 200"));
+    assert!(started.elapsed() < IDLE_FOR / 2, "{:?}", started.elapsed());
 }
 
 #[tokio::test]
