@@ -31,7 +31,10 @@ pub async fn open_namespace(state: &AppState) {
     let opened = search::read_stats(state, namespace, false).await;
     let (namespace, took_ms) = (namespace.as_str(), started.elapsed().as_millis() as u64);
     match opened {
-        Ok(stats) => tracing::info!(namespace, documents = stats.documents, took_ms, "namespace opened"),
+        Ok(stats) => {
+            state.set_open();
+            tracing::info!(namespace, documents = stats.documents, took_ms, "namespace opened");
+        }
         Err(error) => tracing::warn!(namespace, reason = error.code, took_ms, "namespace not opened in advance"),
     }
 }

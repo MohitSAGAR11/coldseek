@@ -66,6 +66,17 @@ async fn a_namespace_that_cannot_be_opened_does_not_stop_the_server() {
     }
 }
 
+/// Opening downloads 45 MB, which a tenth of a CPU also has to decrypt.
+#[tokio::test(start_paused = true)]
+async fn a_visitor_who_comes_during_the_opening_may_wait_longer() {
+    let app = starting_app(Behave::Take(Duration::from_secs(30)), |_| {});
+    app.finish_starting();
+    let search = async || app.search(json!({"query": "q", "mode": "text"}).to_string()).await.status;
+    assert_eq!(search().await, StatusCode::OK);
+    open_namespace(&app.state).await;
+    assert_eq!(search().await, StatusCode::GATEWAY_TIMEOUT);
+}
+
 #[tokio::test]
 async fn nothing_is_opened_on_an_empty_budget() {
     let app = app_with(Behave::Answer, |config| config.limits.per_month.reads = 0);

@@ -1,6 +1,12 @@
 //! What every handler shares.
 
-use std::{sync::Arc, time::SystemTime};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::SystemTime,
+};
 
 use coldseek_core::{Result, keys::Namespace, service::SearchService};
 use coldseek_embed::Embedder;
@@ -47,6 +53,7 @@ struct Shared {
     /// Filled in after the port is open, because loading the model takes a while
     /// on a tenth of a CPU and the first visitor is already waiting.
     backend: SetOnce<Backend>,
+    opened: AtomicBool,
     admin_token: Option<AdminToken>,
     shown_namespace: Namespace,
     limits: Limits,
@@ -71,6 +78,7 @@ impl AppState {
         let meters = Meters { storage: storage.clone(), traffic: traffic.clone() };
         Self(Arc::new(Shared {
             backend: SetOnce::new(),
+            opened: AtomicBool::new(false),
             admin_token: config.admin_token.clone(),
             shown_namespace: config.shown_namespace.clone(),
             limiter: RateLimiter::new(limits.rates.clone(), limits.tracked_clients),
@@ -96,6 +104,13 @@ impl AppState {
     /// Waits for startup to finish. The request timeout bounds the wait.
     pub async fn backend(&self) -> &Backend {
         self.0.backend.wait().await
+    }
+    /// Whether the namespace of the demo was opened in advance.
+    pub fn is_open(&self) -> bool {
+        self.0.opened.load(Ordering::Relaxed)
+    }
+    pub fn set_open(&self) {
+        self.0.opened.store(true, Ordering::Relaxed);
     }
     pub fn admin_token(&self) -> Option<&AdminToken> {
         self.0.admin_token.as_ref()

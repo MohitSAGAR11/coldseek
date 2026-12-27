@@ -120,6 +120,7 @@ Whoever sends no `Authorization` header is a guest. A wrong token is a 401, not 
   costs less. People behind one address share it.
 - A search runs to its end even if the caller leaves, holds its place meanwhile, and is
   paid for in full.
+- A search may take 15 seconds, or 50 while the server is still opening the index.
 - Headers have 10 seconds to arrive and 32 KB of room. A connection that never asked for
   anything closes after 10 seconds too, and one between two requests after 125. At most 256
   are open at once, and more wait until one closes.

@@ -48,6 +48,8 @@ pub struct Limits {
     pub concurrent_searches: usize,
     pub concurrent_writes: usize,
     pub request_timeout: Duration,
+    /// The same until the namespace of the demo is open.
+    pub opening_timeout: Duration,
     pub write_timeout: Duration,
     pub rates: Rates,
     /// What may be used of the free plans. See `budget`.
@@ -72,6 +74,8 @@ impl Default for Limits {
             concurrent_searches: 8,
             concurrent_writes: 2,
             request_timeout: Duration::from_secs(15),
+            // Opening downloads 45 MB and has to decrypt them. The page waits 60 s.
+            opening_timeout: Duration::from_secs(50),
             write_timeout: Duration::from_secs(60),
             rates: Rates {
                 any: Rate { burst: 60, per_minute: 300 },

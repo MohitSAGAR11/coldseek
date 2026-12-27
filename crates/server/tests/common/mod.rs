@@ -188,6 +188,7 @@ pub fn app() -> App {
 pub fn app_with(behave: Behave, adjust: impl FnOnce(&mut Config)) -> App {
     let app = starting_app(behave, adjust);
     app.finish_starting();
+    app.state.set_open();
     app
 }
 

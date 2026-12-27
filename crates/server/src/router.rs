@@ -48,13 +48,10 @@ pub fn router(state: AppState, config: &Config) -> Router {
         .layer(DefaultBodyLimit::max(limits.write_body_bytes))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth::require_admin));
 
-    let answer_by: Deadline = (limits.request_timeout, ApiError::timeout);
-    // Once a write has started, only "unknown" is an honest answer.
-    let write_by: Deadline = (limits.write_timeout, ApiError::uncertain);
     let limited = reads
         .merge(owner)
-        .layer(middleware::from_fn_with_state(answer_by, deadline))
-        .merge(writes.layer(middleware::from_fn_with_state(write_by, deadline)))
+        .layer(middleware::from_fn_with_state(state.clone(), answer_in_time))
+        .merge(writes.layer(middleware::from_fn_with_state(state.clone(), write_in_time)))
         .layer(middleware::from_fn_with_state(state.clone(), identify));
 
     let app = Router::new()
@@ -122,10 +119,19 @@ async fn identify(
     response
 }
 
-type Deadline = (Duration, fn() -> ApiError);
+async fn answer_in_time(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let limits = state.limits();
+    let limit = if state.is_open() { limits.request_timeout } else { limits.opening_timeout };
+    in_time(limit, ApiError::timeout, request, next).await
+}
+
+/// Once a write has started, only "unknown" is an honest answer.
+async fn write_in_time(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    in_time(state.limits().write_timeout, ApiError::uncertain, request, next).await
+}
 
 /// Covers reading the body too, so a client that trickles bytes is cut off.
-async fn deadline(State((limit, expired)): State<Deadline>, request: Request, next: Next) -> Response {
+async fn in_time(limit: Duration, expired: fn() -> ApiError, request: Request, next: Next) -> Response {
     tokio::time::timeout(limit, next.run(request)).await.unwrap_or_else(|_| expired().into_response())
 }
 
