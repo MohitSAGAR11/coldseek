@@ -104,6 +104,18 @@ BUGS = {
         "swap() reports Conflict although our manifest may have been live",
         "the reference check spares files in use", [NO_SWAP_SAFEGUARD]),
     "no-swap-safeguard-and-no-reference-check": ("both of these", None, [NO_SWAP_SAFEGUARD, NO_REFERENCE_CHECK]),
+    "retired-files-kept": ("replaced segment files are never deleted", None, [
+        (COMPACT, "    objects::delete_all(&state.store, due.into_iter().map(|r| r.key)).await;\n",
+         "    drop(due);\n"),
+    ]),
+    "old-log-kept": ("log entries below the floor are never deleted", None, [
+        (COMPACT, "    objects::delete_all(&state.store, (from..next.wal_floor).map(|seq| state.ns.wal(seq))).await;\n",
+         "    let _ = from;\n"),
+    ]),
+    "loser-keeps-uploads": ("a compaction that loses the race leaves its files behind", None, [
+        (COMPACT, "            discard_unreferenced(state, uploaded).await;\n",
+         "            if uploaded.is_empty() {\n                discard_unreferenced(state, uploaded).await;\n            }\n"),
+    ]),
     "share-old-refresh": ("a caller shares a refresh that began before it arrived", None, [
         (NAMESPACE, "        let started = self.ticket();\n        let latest = self.load(self.cached(), trace).await?;\n",
          "        let latest = self.load(self.cached(), trace).await?;\n        let started = self.ticket();\n"),

@@ -115,6 +115,18 @@ impl History {
         self.notes.push(Note { at, ms, text });
     }
 
+    /// Whether something happened after which files may stay behind for good: a
+    /// compaction or load that never finished or doesn't know its outcome, or a
+    /// delete that failed.
+    pub fn excuses_orphans(&self) -> bool {
+        let unfinished = |op: &Op| {
+            let builds = matches!(op.call, Call::Compact | Call::Load(_));
+            builds && matches!(&op.reply, Some(Reply::Failed(why)) if !why.starts_with("conflict"))
+        };
+        let signs = [" crashed", "delete failed", "compaction failed"];
+        self.ops.iter().any(unfinished) || self.notes.iter().any(|n| signs.iter().any(|sign| n.text.contains(sign)))
+    }
+
     /// One line per event. With `key`, only operations that involve it.
     pub fn trace(&self, key: Option<Key>) -> String {
         let mut lines: Vec<(u64, String)> = vec![];
