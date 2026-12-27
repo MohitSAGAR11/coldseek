@@ -16,7 +16,7 @@ use prometheus_client::{
 };
 
 use crate::{
-    budget::{Period, Usage},
+    budget::{Budget, Period},
     error::ApiError,
     state::AppState,
 };
@@ -64,6 +64,7 @@ pub struct Metrics {
     storage_requests: Counter,
     storage_bytes: Counter,
     storage_reads: Counter,
+    storage_read_bytes: Counter,
     budget: Family<BudgetLabels, Gauge>,
     bytes_sent: Gauge<u64, AtomicU64>,
     resident: Gauge<u64, AtomicU64>,
@@ -84,6 +85,7 @@ impl Metrics {
             storage_requests: Counter::default(),
             storage_bytes: Counter::default(),
             storage_reads: Counter::default(),
+            storage_read_bytes: Counter::default(),
             budget: Family::default(),
             bytes_sent: Gauge::default(),
             resident: Gauge::default(),
@@ -100,6 +102,8 @@ impl Metrics {
         registry.register_with_unit("storage_fetched", help, Unit::Bytes, metrics.storage_bytes.clone());
         let help = "Objects and ranges read from the object store, for any reason";
         registry.register("storage_reads", help, metrics.storage_reads.clone());
+        let help = "Bytes downloaded from the object store, for any reason";
+        registry.register_with_unit("storage_read", help, Unit::Bytes, metrics.storage_read_bytes.clone());
         let help = "What is left of the free plans, by this server's reckoning";
         registry.register("budget_left", help, metrics.budget.clone());
         let help = "Bytes sent since the start, by the kernel's count if it can be read";
@@ -141,22 +145,32 @@ impl Metrics {
         &self.storage_reads
     }
 
+    pub fn storage_read_bytes(&self) -> &Counter {
+        &self.storage_read_bytes
+    }
+
     pub fn shed(&self) {
         self.shed.inc();
     }
 
-    fn render(&self, left: Option<[(Period, Usage); 2]>, sent: u64) -> Result<String, fmt::Error> {
-        for (period, left) in left.into_iter().flatten() {
+    fn show_budget(&self, budget: &Budget) {
+        let show = |period, unit, left: u64| {
+            let left = i64::try_from(left).unwrap_or(i64::MAX);
+            self.budget.get_or_create(&BudgetLabels { period, unit }).set(left);
+        };
+        show("5_minutes", "reads", budget.left_in_window());
+        for (period, left) in budget.left().into_iter().flatten() {
             let period = match period {
                 Period::Day => "day",
                 Period::Month => "month",
             };
-            for (unit, value) in [("reads", left.reads), ("bytes", left.bytes)] {
-                let value = i64::try_from(value).unwrap_or(i64::MAX);
-                self.budget.get_or_create(&BudgetLabels { period, unit }).set(value);
-            }
+            show(period, "reads", left.reads);
+            show(period, "bytes_sent", left.sent);
+            show(period, "bytes_fetched", left.fetched);
         }
-        self.bytes_sent.set(sent);
+    }
+
+    fn render(&self) -> Result<String, fmt::Error> {
         self.resident.set(resident_bytes().unwrap_or_default());
         let mut text = String::new();
         encode(&mut text, &self.registry)?;
@@ -196,7 +210,9 @@ fn resident_bytes() -> Option<u64> {
 
 pub async fn handle(State(state): State<AppState>) -> Response {
     let metrics = state.metrics();
-    match metrics.render(state.budget().left(), state.traffic().sent(metrics.storage_reads().get())) {
+    metrics.show_budget(state.budget());
+    metrics.bytes_sent.set(state.traffic().sent(metrics.storage_reads().get()));
+    match metrics.render() {
         Ok(text) => ([(header::CONTENT_TYPE, CONTENT_TYPE)], text).into_response(),
         Err(error) => {
             tracing::error!(%error, "metrics could not be encoded");

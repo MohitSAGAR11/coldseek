@@ -24,9 +24,8 @@ use coldseek_core::{
         NamespaceStats, QueryTrace, SearchHit, SearchRequest, SearchResponse, SearchService, StorageRead, WriteAck,
     },
 };
-use coldseek_server::{AppState, Backend, Config, TextEmbedder, router, traffic::Traffic};
+use coldseek_server::{AppState, Backend, Config, TextEmbedder, meter::Meter, router, traffic::Traffic};
 use object_store::{ObjectStore, memory::InMemory};
-use prometheus_client::metrics::counter::Counter;
 use serde_json::Value;
 use tower::ServiceExt;
 
@@ -45,6 +44,8 @@ pub enum Behave {
     Take(Duration),
     /// Holds its thread for this long, as scoring does.
     Compute(Duration),
+    /// Storage has had enough, and asks for a minute without requests.
+    Throttled,
     Panic,
 }
 
@@ -59,7 +60,7 @@ pub fn long_text() -> String {
 
 pub struct FakeEngine {
     behave: Behave,
-    storage_reads: Counter,
+    storage: Meter,
     /// Reads per call.
     pub metered: AtomicU64,
     pub searches: Mutex<Vec<(Namespace, SearchRequest)>>,
@@ -71,7 +72,7 @@ pub struct FakeEngine {
 
 impl FakeEngine {
     async fn act(&self) -> Result<()> {
-        self.storage_reads.inc_by(self.metered.load(Ordering::SeqCst));
+        self.storage.reads.inc_by(self.metered.load(Ordering::SeqCst));
         match self.behave {
             Behave::Answer => Ok(()),
             Behave::Fail(error) => Err(error()),
@@ -82,6 +83,10 @@ impl FakeEngine {
             Behave::Compute(time) => {
                 std::thread::sleep(time);
                 Ok(())
+            }
+            Behave::Throttled => {
+                self.storage.pause_for(Duration::from_secs(60));
+                Err(Error::Storage(SECRET.into()))
             }
             Behave::Panic => panic!("{SECRET}"),
         }
@@ -201,7 +206,7 @@ pub fn starting_app(behave: Behave, adjust: impl FnOnce(&mut Config)) -> App {
     let state = AppState::with(&config, Arc::new(Traffic::estimated()), Arc::new(SystemTime::now));
     let engine = Arc::new(FakeEngine {
         behave,
-        storage_reads: state.metrics().storage_reads().clone(),
+        storage: state.storage().clone(),
         metered: AtomicU64::new(METERED),
         searches: Mutex::default(),
         upserts: Mutex::default(),

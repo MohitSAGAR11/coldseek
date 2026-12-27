@@ -22,8 +22,9 @@ services:
         value: s3
       - key: COLDSEEK_NAMESPACE
         value: arxiv
+      # What Hugging Face asks for. R2 and Tigris call theirs "auto".
       - key: S3_REGION
-        value: auto
+        value: us-east-1
       # Entered once in the Render dashboard, never stored in this file.
       - key: S3_ENDPOINT
         sync: false

@@ -52,6 +52,8 @@ pub struct Limits {
     pub rates: Rates,
     /// What may be used of the free plans. See `budget`.
     pub per_month: Usage,
+    /// Reads from storage in any five minutes.
+    pub reads_per_window: u64,
     /// How many callers the rate limiter remembers.
     pub tracked_clients: usize,
     pub connections: Connections,
@@ -75,13 +77,16 @@ impl Default for Limits {
                 any: Rate { burst: 60, per_minute: 300 },
                 search: Rate { burst: 20, per_minute: 30 },
                 fresh: Rate { burst: 5, per_minute: 6 },
-                // About 30 different searches at once, then two in three minutes. An
+                // About 30 different searches at once, then one in three minutes. An
                 // address that never stops gets a quarter of the day's share.
-                sent: SentRate { burst: 3_000_000, per_minute: 60_000 },
+                sent: SentRate { burst: 5_000_000, per_minute: 60_000 },
             },
-            // Cloudflare R2 has 10 million reads a month for free, and Render 5 GB
-            // of bytes sent, for all services of an account together.
-            per_month: Usage { reads: 8_000_000, bytes: 3_000_000_000 },
+            // Render sends 5 GB a month for free, for all services of an account
+            // together. The rest depends on who provides the storage. Without a
+            // setting, downloads are only counted.
+            per_month: Usage { reads: 8_000_000, sent: 3_000_000_000, fetched: u64::MAX },
+            // Hugging Face allows 5,000 downloads in five minutes.
+            reads_per_window: 4_000,
             tracked_clients: 20_000,
             connections: Connections::default(),
         }
@@ -107,7 +112,15 @@ impl Config {
             admin_token: get("COLDSEEK_ADMIN_TOKEN").map(|token| admin_token(&token)).transpose()?,
             cors_origin: get("COLDSEEK_CORS_ORIGIN").map(|origin| cors_origin(&origin)).transpose()?,
             shown_namespace: Namespace::new(&namespace).map_err(|e| invalid("COLDSEEK_NAMESPACE", e.to_string()))?,
-            limits: Limits { per_month: per_month(get)?, ..Limits::default() },
+            limits: Limits {
+                per_month: per_month(get)?,
+                reads_per_window: number(
+                    get,
+                    "COLDSEEK_STORAGE_READS_PER_5_MINUTES",
+                    Limits::default().reads_per_window,
+                )?,
+                ..Limits::default()
+            },
         })
     }
 }
@@ -128,7 +141,8 @@ fn per_month(get: impl Fn(&'static str) -> Option<String>) -> Result<Usage, Conf
     let default = Limits::default().per_month;
     Ok(Usage {
         reads: number(&get, "COLDSEEK_STORAGE_READS_PER_MONTH", default.reads)?,
-        bytes: number(&get, "COLDSEEK_BYTES_SENT_PER_MONTH", default.bytes)?,
+        sent: number(&get, "COLDSEEK_BYTES_SENT_PER_MONTH", default.sent)?,
+        fetched: number(&get, "COLDSEEK_BYTES_FETCHED_PER_MONTH", default.fetched)?,
     })
 }
 

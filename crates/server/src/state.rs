@@ -11,6 +11,7 @@ use crate::{
     auth::AdminToken,
     budget::{Budget, Clock, Meters},
     config::{Config, Limits},
+    meter::Meter,
     metrics::Metrics,
     rate_limit::RateLimiter,
     traffic::Traffic,
@@ -51,6 +52,7 @@ struct Shared {
     limits: Limits,
     limiter: RateLimiter,
     budget: Budget,
+    storage: Meter,
     traffic: Arc<Traffic>,
     search_slots: Arc<Semaphore>,
     write_slots: Arc<Semaphore>,
@@ -65,7 +67,8 @@ impl AppState {
     pub fn with(config: &Config, traffic: Arc<Traffic>, clock: Clock) -> Self {
         let limits = config.limits.clone();
         let metrics = Metrics::new();
-        let meters = Meters { reads: metrics.storage_reads().clone(), traffic: traffic.clone() };
+        let storage = Meter::new(metrics.storage_reads().clone(), metrics.storage_read_bytes().clone(), clock.clone());
+        let meters = Meters { storage: storage.clone(), traffic: traffic.clone() };
         Self(Arc::new(Shared {
             backend: SetOnce::new(),
             admin_token: config.admin_token.clone(),
@@ -73,7 +76,8 @@ impl AppState {
             limiter: RateLimiter::new(limits.rates.clone(), limits.tracked_clients),
             search_slots: Arc::new(Semaphore::new(limits.concurrent_searches)),
             write_slots: Arc::new(Semaphore::new(limits.concurrent_writes)),
-            budget: Budget::new(limits.per_month, meters, clock),
+            budget: Budget::new(limits.per_month, limits.reads_per_window, meters, clock),
+            storage,
             traffic,
             metrics,
             limits,
@@ -107,6 +111,10 @@ impl AppState {
     }
     pub fn budget(&self) -> &Budget {
         &self.0.budget
+    }
+    /// What has been read from object storage.
+    pub fn storage(&self) -> &Meter {
+        &self.0.storage
     }
     pub fn traffic(&self) -> &Traffic {
         &self.0.traffic

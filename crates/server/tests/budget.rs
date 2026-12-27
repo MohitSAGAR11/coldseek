@@ -16,6 +16,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use coldseek_server::{
     Config,
     budget::{Budget, Clock, LEAST_PORTION, Ledger, Meters, Period, Refusal, Usage},
+    meter::Meter,
     traffic::{SENT_PER_READ, Traffic, sent_in},
 };
 use common::{App, Behave, METERED, Reply, app_with, from_visitor, request, with_header};
@@ -59,8 +60,14 @@ impl World {
     }
 
     fn start(&self) -> Server {
-        let meters = Meters { reads: Counter::default(), traffic: Arc::new(Traffic::estimated()) };
-        Server { budget: Arc::new(Budget::new(self.caps, meters.clone(), self.clock())), meters }
+        self.start_with_window(u64::MAX)
+    }
+
+    fn start_with_window(&self, reads_per_window: u64) -> Server {
+        let storage = Meter::new(Counter::default(), Counter::default(), self.clock());
+        let meters = Meters { storage, traffic: Arc::new(Traffic::estimated()) };
+        let budget = Arc::new(Budget::new(self.caps, reads_per_window, meters.clone(), self.clock()));
+        Server { budget, meters }
     }
 
     async fn ledger(&self, month: &str) -> Option<Ledger> {
@@ -73,7 +80,7 @@ impl World {
 impl Server {
     /// Each read sends `SENT_PER_READ` bytes as well.
     fn use_up(&self, reads: u64) {
-        self.meters.reads.inc_by(reads);
+        self.meters.storage.reads.inc_by(reads);
     }
 
     /// Searches until refused, and returns what that used.
@@ -90,8 +97,10 @@ impl Server {
     }
 }
 
+const NO_CAP: Usage = Usage { reads: u64::MAX, sent: u64::MAX, fetched: u64::MAX };
+
 fn reads(reads: u64) -> Usage {
-    Usage { reads, bytes: u64::MAX / 4 }
+    Usage { reads, ..NO_CAP }
 }
 
 #[tokio::test]
@@ -151,7 +160,7 @@ async fn no_number_of_restarts_gets_past_the_caps() {
 fn restarts_all_month_waste_less_than_a_fifth_of_reads_and_half_of_bytes() {
     let restarts = 31 * 24 * 4;
     assert!(restarts * LEAST_PORTION.reads <= 8_000_000 / 5, "{}", restarts * LEAST_PORTION.reads);
-    assert!(restarts * LEAST_PORTION.bytes <= 3_000_000_000 / 2, "{}", restarts * LEAST_PORTION.bytes);
+    assert!(restarts * LEAST_PORTION.sent <= 3_000_000_000 / 2, "{}", restarts * LEAST_PORTION.sent);
 }
 
 #[tokio::test]
@@ -178,17 +187,88 @@ async fn two_servers_share_one_budget() {
 /// Bytes run out first if replies are large, and reads if they aren't.
 #[tokio::test]
 async fn either_cap_is_enough_to_stop() {
-    let world = World::new("2026-12-01T10:00", Usage { reads: u64::MAX / 4, bytes: 800_000_000 });
+    let world = World::new("2026-12-01T10:00", Usage { sent: 800_000_000, ..NO_CAP });
     let server = world.start();
     let (used, refusal) = server.exhaust(&world, 60).await;
     assert!(used * SENT_PER_READ >= 100_000_000 && (used - 60) * SENT_PER_READ < 100_000_000, "{used}");
     assert!(matches!(refusal, Refusal::UsedUp { period: Period::Day, .. }));
 }
 
+/// Not every provider says how much may be downloaded, so it is always written down.
+#[tokio::test]
+async fn bytes_downloaded_are_written_down_and_can_have_a_cap() {
+    for (cap, day) in [(u64::MAX, None), (8_000_000_000, Some(Period::Day))] {
+        let world = World::new("2026-12-01T10:00", Usage { fetched: cap, ..NO_CAP });
+        let server = world.start();
+        server.budget.admit(world.bucket.as_ref()).await.unwrap();
+        server.meters.storage.fetched.inc_by(1_100_000_000);
+        let refused = match server.budget.admit(world.bucket.as_ref()).await {
+            Err(Refusal::UsedUp { period, .. }) => Some(period),
+            _ => None,
+        };
+        assert_eq!(refused, day, "{cap}");
+        server.budget.give_back(world.bucket.as_ref()).await;
+        assert_eq!(world.ledger("2026-12").await.unwrap().month.fetched, 1_100_000_000);
+    }
+}
+
+/// Some providers count requests in windows of five minutes. Nobody knows when
+/// theirs begin, so every five minutes have to stay below the cap.
+#[tokio::test]
+async fn no_five_minutes_have_more_reads_than_allowed() {
+    const CAP: u64 = 4_000;
+    let world = World::new("2026-12-01T10:00", NO_CAP);
+    let server = world.start_with_window(CAP);
+    let mut made: Vec<(u64, u64)> = Vec::new();
+    let mut second = 0;
+    while second < 3_600 {
+        match server.budget.admit(world.bucket.as_ref()).await {
+            Ok(()) => {
+                server.use_up(60);
+                made.push((second, 60));
+                world.pass(Duration::from_secs(1));
+                second += 1;
+            }
+            Err(Refusal::StorageBusy { wait }) => {
+                assert!(!wait.is_zero() && wait <= 5 * MINUTE, "{wait:?}");
+                // Whoever comes back when told gets in.
+                world.pass(wait);
+                second += wait.as_secs();
+                assert!(server.budget.admit(world.bucket.as_ref()).await.is_ok(), "after {wait:?}");
+            }
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    let in_window = |from: u64| made.iter().filter(|(at, _)| (from..from + 300).contains(at)).map(|(_, n)| n).sum();
+    let most: u64 = (0..3_600).map(in_window).max().unwrap();
+    assert!((CAP..CAP + 60).contains(&most), "{most}");
+    let total: u64 = made.iter().map(|(_, n)| n).sum();
+    assert!(total >= 11 * CAP, "{total} in an hour");
+}
+
+#[tokio::test]
+async fn after_five_quiet_minutes_everything_is_allowed_again() {
+    let world = World::new("2026-12-01T10:00", NO_CAP);
+    let server = world.start_with_window(4_000);
+    let admit = async || server.budget.admit(world.bucket.as_ref()).await;
+    admit().await.unwrap();
+    server.use_up(4_000);
+    assert!(matches!(admit().await, Err(Refusal::StorageBusy { .. })));
+    // The books are kept regularly, also while nobody asks.
+    for _ in 0..31 {
+        world.pass(Duration::from_secs(10));
+        server.budget.catch_up(world.bucket.as_ref()).await;
+    }
+    for _ in 0..66 {
+        admit().await.unwrap();
+        server.use_up(60);
+    }
+}
+
 /// A flood of refused requests sends bytes without ever asking for a portion.
 #[tokio::test]
 async fn bytes_nobody_asked_for_are_written_down_too() {
-    let world = World::new("2026-12-01T10:00", Usage { reads: 8_000_000, bytes: 3_000_000_000 });
+    let world = World::new("2026-12-01T10:00", Usage { reads: 8_000_000, sent: 3_000_000_000, ..NO_CAP });
     let server = world.start();
     server.budget.admit(world.bucket.as_ref()).await.unwrap();
     server.budget.catch_up(world.bucket.as_ref()).await;
@@ -196,7 +276,7 @@ async fn bytes_nobody_asked_for_are_written_down_too() {
     server.meters.traffic.replied(500_000_000);
     server.budget.catch_up(world.bucket.as_ref()).await;
     let after = world.ledger("2026-12").await.unwrap();
-    assert!(after.today.bytes >= 500_000_000, "{before:?} {after:?}");
+    assert!(after.today.sent >= 500_000_000, "{before:?} {after:?}");
     // That is more than a day's worth, and tomorrow starts afresh.
     assert!(server.budget.admit(world.bucket.as_ref()).await.is_err());
     world.pass(DAY);
@@ -207,10 +287,10 @@ async fn bytes_nobody_asked_for_are_written_down_too() {
 #[tokio::test]
 async fn a_busy_day_needs_few_writes() {
     let bucket = Arc::new(Flaky::default());
-    let caps = Usage { reads: 8_000_000, bytes: 3_000_000_000 };
+    let caps = Usage { reads: 8_000_000, sent: 3_000_000_000, ..NO_CAP };
     let world = World { bucket: bucket.clone(), ..World::new("2026-12-01T10:00", caps) };
     let (used, _) = world.start().exhaust(&world, 60).await;
-    assert!(used * SENT_PER_READ >= caps.bytes / 8);
+    assert!(used * SENT_PER_READ >= caps.sent / 8);
     let writes = bucket.writes.load(Ordering::SeqCst);
     assert!((5..=30).contains(&writes), "{writes}");
 }
@@ -476,8 +556,43 @@ async fn an_unreachable_ledger_is_the_servers_fault() {
 }
 
 #[tokio::test]
+async fn too_many_reads_in_five_minutes_make_guests_wait() {
+    let app = app_with(Behave::Answer, |config| config.limits.reads_per_window = METERED);
+    assert_eq!(search(&app, 1).await.status, StatusCode::OK);
+    let reply = search(&app, 2).await;
+    assert_eq!((reply.status, reply.code().as_str()), (StatusCode::TOO_MANY_REQUESTS, "storage_busy"));
+    let wait: u64 = reply.header("retry-after").unwrap().parse().unwrap();
+    assert!((290..=300).contains(&wait), "{wait}");
+    let text = app.admin(Method::GET, "/metrics", "").await.text;
+    assert!(text.contains("coldseek_budget_left{period=\"5_minutes\",unit=\"reads\"} 0"), "{text}");
+}
+
+/// Asking again at once would only make it last longer.
+#[tokio::test]
+async fn when_storage_asks_for_a_pause_everyone_is_told_how_long() {
+    let app = app_with(Behave::Throttled, |_| {});
+    let owner = json!({"query": "q", "mode": "text"}).to_string();
+    let replies = [
+        search(&app, 1).await,
+        search(&app, 2).await,
+        app.send(request(Method::GET, "/v1/ns/arxiv/stats", "")).await,
+        app.admin(Method::POST, "/v1/ns/arxiv/search", owner).await,
+    ];
+    for reply in replies {
+        assert_eq!((reply.status, reply.code().as_str()), (StatusCode::TOO_MANY_REQUESTS, "storage_busy"));
+        let wait: u64 = reply.header("retry-after").unwrap().parse().unwrap();
+        assert!((55..=60).contains(&wait), "{wait}");
+        assert!(reply.json()["error"]["message"].as_str().unwrap().contains(&format!("in {wait} s")), "{}", reply.text);
+    }
+    // The owner isn't held back here, but by the store itself. See tests/storage.rs.
+    assert_eq!(app.engine.searches.lock().unwrap().len(), 2, "the first guest and the owner");
+}
+
+#[tokio::test]
 async fn metrics_show_what_is_left() {
-    let app = app_with(Behave::Answer, |config| config.limits.per_month = Usage { reads: 8_000, bytes: 800_000_000 });
+    let app = app_with(Behave::Answer, |config| {
+        config.limits.per_month = Usage { reads: 8_000, sent: 800_000_000, ..NO_CAP }
+    });
     let shown = async |labels: &str| {
         let text = app.admin(Method::GET, "/metrics", "").await.text;
         let name = format!("coldseek_budget_left{{{labels}}} ");
@@ -488,7 +603,7 @@ async fn metrics_show_what_is_left() {
     assert_eq!(shown(r#"period="day",unit="reads""#).await, Some(1_000 - METERED as i64));
     assert_eq!(shown(r#"period="month",unit="reads""#).await, Some(8_000 - METERED as i64));
     let bytes: Range<i64> = 99_900_000..100_000_000;
-    assert!(bytes.contains(&shown(r#"period="day",unit="bytes""#).await.unwrap()));
+    assert!(bytes.contains(&shown(r#"period="day",unit="bytes_sent""#).await.unwrap()));
 }
 
 #[test]
@@ -496,9 +611,17 @@ fn the_caps_are_settings() {
     let parse = |name: &'static str, value: &'static str| {
         Config::parse(move |asked| (asked == name).then(|| value.to_owned())).map(|config| config.limits.per_month)
     };
-    let default = Usage { reads: 8_000_000, bytes: 3_000_000_000 };
+    let default = Usage { reads: 8_000_000, sent: 3_000_000_000, ..NO_CAP };
     assert_eq!(parse("PORT", "80").unwrap(), default);
     assert_eq!(parse("COLDSEEK_STORAGE_READS_PER_MONTH", "5000000").unwrap(), Usage { reads: 5_000_000, ..default });
-    assert_eq!(parse("COLDSEEK_BYTES_SENT_PER_MONTH", "1000000").unwrap(), Usage { bytes: 1_000_000, ..default });
+    assert_eq!(parse("COLDSEEK_BYTES_SENT_PER_MONTH", "1000000").unwrap(), Usage { sent: 1_000_000, ..default });
+    let fetched = parse("COLDSEEK_BYTES_FETCHED_PER_MONTH", "9000000").unwrap();
+    assert_eq!(fetched, Usage { fetched: 9_000_000, ..default });
     assert!(parse("COLDSEEK_BYTES_SENT_PER_MONTH", "3 GB").is_err());
+    let window = |value: Option<&'static str>| {
+        let config =
+            Config::parse(move |name| value.filter(|_| name == "COLDSEEK_STORAGE_READS_PER_5_MINUTES").map(Into::into));
+        config.unwrap().limits.reads_per_window
+    };
+    assert_eq!((window(None), window(Some("900"))), (4_000, 900));
 }

@@ -21,6 +21,7 @@ use tracing::Instrument;
 
 use crate::{
     auth,
+    budget::Refusal,
     client_ip::ClientKey,
     config::Limits,
     error::ApiError,
@@ -150,7 +151,7 @@ pub async fn read_stats(state: &AppState, ns: &Namespace, is_owner: bool) -> Res
     if !is_owner {
         admit(state, backend).await?;
     }
-    Ok(backend.service.stats(ns).await?)
+    backend.service.stats(ns).await.map_err(|error| failed(state, error))
 }
 
 pub async fn run(
@@ -242,6 +243,17 @@ async fn admit(state: &AppState, backend: &Backend) -> Result<(), ApiError> {
     })
 }
 
+/// If storage has just refused to answer, says when to come back.
+fn failed(state: &AppState, error: Error) -> ApiError {
+    match state.storage().pause() {
+        Some(wait) if matches!(error, Error::Storage(_)) => {
+            tracing::warn!(%error, "storage is busy");
+            ApiError::no_budget(Refusal::StorageBusy { wait })
+        }
+        _ => error.into(),
+    }
+}
+
 async fn execute(
     state: &AppState,
     caller: Caller,
@@ -274,7 +286,8 @@ async fn execute(
     // A failed search doesn't say what it read.
     let reads = found.as_ref().map_or(READS_PER_SEARCH, |response| requests(&response.trace));
     state.limiter().charge(caller.client, reads * SENT_PER_READ);
-    Ok(SearchReply { response: found?, embed_us: embed_time.as_micros() as u64 })
+    let response = found.map_err(|error| failed(state, error))?;
+    Ok(SearchReply { response, embed_us: embed_time.as_micros() as u64 })
 }
 
 /// Runs the model on the blocking pool, so a large batch can't stall other

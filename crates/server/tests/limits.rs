@@ -161,10 +161,10 @@ fn a_caller_who_used_much_waits_until_it_is_paid_off() {
 fn a_visitor_can_try_the_demo_but_not_use_it_up() {
     let limits = Limits::default();
     let sent = limits.rates.sent;
-    let new_search = 60 * SENT_PER_READ + 20_000;
+    let new_search = 50 * SENT_PER_READ + 16_000;
     assert!(sent.burst / new_search >= 30, "{}", sent.burst / new_search);
     let all_day = sent.burst + sent.per_minute * 24 * 60;
-    let shared = limits.per_month.bytes / 8;
+    let shared = limits.per_month.sent / 8;
     assert!(all_day <= shared / 4, "{all_day} of {shared}");
 }
 

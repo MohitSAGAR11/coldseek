@@ -4,8 +4,11 @@ use std::{error::Error, process::ExitCode, sync::Arc, thread::available_parallel
 
 use coldseek_embed::Embedder;
 use coldseek_engine::{Engine, EngineConfig};
-use coldseek_server::{AppState, Backend, Config, meter::MeteredStore, router, serve, startup, telemetry};
-use prometheus_client::metrics::counter::Counter;
+use coldseek_server::{
+    AppState, Backend, Config,
+    meter::{Meter, MeteredStore},
+    router, serve, startup, telemetry,
+};
 use tokio::{net::TcpListener, runtime::Handle, task::JoinHandle};
 
 type Failure = Box<dyn Error + Send + Sync>;
@@ -34,8 +37,8 @@ async fn run() -> Result<(), Failure> {
     tracing::info!(port = config.port, writes = config.admin_token.is_some(), threads, "listening");
 
     let connections = config.limits.connections;
-    let reads = state.metrics().storage_reads().clone();
-    let loading = tokio::task::spawn_blocking(move || load(&config, reads));
+    let storage = state.storage().clone();
+    let loading = tokio::task::spawn_blocking(move || load(&config, storage));
     tokio::select! {
         result = serve::serve(listener, app, stop, serve::DRAIN_TIME, connections) => {
             startup::close_books(&state).await;
@@ -59,9 +62,9 @@ async fn finish_loading(loading: JoinHandle<Result<Backend, Failure>>, state: &A
     }
 }
 
-fn load(config: &Config, reads: Counter) -> Result<Backend, Failure> {
+fn load(config: &Config, storage: Meter) -> Result<Backend, Failure> {
     let embedder = Embedder::load(&config.model_dir, config.dim)?;
-    let store = Arc::new(MeteredStore::new(coldseek_storage::store_from_env()?, reads));
+    let store = Arc::new(MeteredStore::new(coldseek_storage::store_from_env()?, storage));
     let engine = Engine::new(
         store.clone(),
         EngineConfig { dim: config.dim, cache_bytes: config.cache_bytes, ..Default::default() },

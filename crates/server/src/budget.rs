@@ -1,16 +1,16 @@
 //! What the server may use of the free plans it lives on, however often it restarts.
 //!
-//! Two things are free only up to a point: reads from object storage, and bytes
-//! sent. Both have a monthly cap here, and an eighth of it for one day.
+//! Three things are free only up to a point: reads from object storage, bytes sent,
+//! and bytes downloaded. Each can have a monthly cap, and an eighth of it for one
+//! day.
 //!
 //! **A ledger in the bucket.** One small object per month holds what has been used.
 //! Before the server uses anything it writes the next portion down there, with a
 //! compare-and-swap, and then spends it from memory. So the caps hold through any
-//! number of restarts and with several servers, and visitors can come all at once:
-//! there is no rate to keep to, only a total.
+//! number of restarts and with several servers, and visitors can come all at once.
 //!
 //! **Nothing is counted per search.** The store counts every read and the kernel
-//! every byte, for the whole process. A portion is a promise about how far those two
+//! every byte, for the whole process. A portion is a promise about how far those
 //! counters may go. Failed, abandoned and concurrent searches, refused requests and
 //! the owner's writes are all in them, once each. A search may start as long as the
 //! counters are below that mark, and what it uses beyond it is added to the ledger
@@ -18,8 +18,12 @@
 //!
 //! **Restarts.** A clean stop gives back what is left of the portion. A crash loses
 //! it, which wastes some of the cap but never exceeds it.
+//!
+//! **Five minutes.** Storage may also limit requests over minutes. That cap is kept
+//! in memory only. If a restart forgets it, storage itself says no, see `meter`.
 
 use std::{
+    collections::VecDeque,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, SystemTime},
 };
@@ -27,24 +31,27 @@ use std::{
 use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveTime, Utc};
 use coldseek_core::Error;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, UpdateVersion, path::Path};
-use prometheus_client::metrics::counter::Counter;
 use serde::{Deserialize, Serialize};
 
-use crate::traffic::Traffic;
+use crate::{meter::Meter, traffic::Traffic};
 
 /// One bad day can't use up the month.
 const DAYS_TO_USE_IT_UP: u64 = 8;
 /// The first portion after a start is the least, because it is what a crash loses.
 /// Later ones are as large as everything used since the start, so they become rare
 /// under load, and waste is never more than use.
-pub const LEAST_PORTION: Usage = Usage { reads: 500, bytes: 500_000 };
-const LARGEST_PORTION: Usage = Usage { reads: 20_000, bytes: 20_000_000 };
+pub const LEAST_PORTION: Usage = Usage { reads: 500, sent: 500_000, fetched: 100_000_000 };
+const LARGEST_PORTION: Usage = Usage { reads: 20_000, sent: 20_000_000, fetched: 1_000_000_000 };
 /// Bytes sent beyond the portion before they are written down unasked. A flood of
 /// refused requests never gets as far as asking.
 const UNRECORDED: u64 = 1_000_000;
 /// Two servers can disagree a few times in a row, but not for long.
 const ATTEMPTS: u32 = 5;
 const LEDGER_TIMEOUT: Duration = Duration::from_secs(5);
+/// Reads are capped over this time, wherever it begins.
+const WINDOW: Duration = Duration::from_secs(300);
+/// Reads are assigned to steps of this length, so they count up to one step longer.
+const WINDOW_STEP: Duration = Duration::from_secs(10);
 /// How long an answer of "no" stands before the ledger is asked again.
 const RECHECK_USED_UP: Duration = Duration::from_secs(60);
 const RECHECK_UNAVAILABLE: Duration = Duration::from_secs(5);
@@ -54,13 +61,22 @@ pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
+    /// Objects and ranges read from storage.
     pub reads: u64,
-    pub bytes: u64,
+    /// Bytes sent, to anyone.
+    pub sent: u64,
+    /// Bytes downloaded from storage.
+    #[serde(default)]
+    pub fetched: u64,
 }
 
 impl Usage {
     fn each(self, other: Self, f: impl Fn(u64, u64) -> u64) -> Self {
-        Self { reads: f(self.reads, other.reads), bytes: f(self.bytes, other.bytes) }
+        Self {
+            reads: f(self.reads, other.reads),
+            sent: f(self.sent, other.sent),
+            fetched: f(self.fetched, other.fetched),
+        }
     }
     fn plus(self, other: Self) -> Self {
         self.each(other, u64::saturating_add)
@@ -69,21 +85,21 @@ impl Usage {
         self.each(other, u64::saturating_sub)
     }
     fn is_below(self, mark: Self) -> bool {
-        self.reads < mark.reads && self.bytes < mark.bytes
+        self.reads < mark.reads && self.sent < mark.sent && self.fetched < mark.fetched
     }
 }
 
 /// What this process has used so far, for whatever reason.
 #[derive(Clone)]
 pub struct Meters {
-    pub reads: Counter,
+    pub storage: Meter,
     pub traffic: Arc<Traffic>,
 }
 
 impl Meters {
     fn now(&self) -> Usage {
-        let reads = self.reads.get();
-        Usage { reads, bytes: self.traffic.sent(reads) }
+        let reads = self.storage.reads.get();
+        Usage { reads, sent: self.traffic.sent(reads), fetched: self.storage.fetched.get() }
     }
 }
 
@@ -98,6 +114,10 @@ pub enum Period {
 pub enum Refusal {
     UsedUp {
         period: Period,
+        wait: Duration,
+    },
+    /// Storage has had enough requests for now.
+    StorageBusy {
         wait: Duration,
     },
     /// The ledger can't be read or written, so nobody knows what is left.
@@ -141,6 +161,41 @@ struct Portion {
     refused: Option<(Reason, SystemTime)>,
 }
 
+/// How many reads had been made at some moments of the last five minutes. The
+/// oldest one is from just before that.
+#[derive(Default)]
+struct Recent(VecDeque<(SystemTime, u64)>);
+
+impl Recent {
+    fn note(&mut self, now: SystemTime, reads: u64) {
+        // If the clock was set back, nothing may be from the future.
+        self.0.iter_mut().for_each(|(at, _)| *at = (*at).min(now));
+        if self.0.back().is_none_or(|(at, _)| age(*at, now) >= WINDOW_STEP) {
+            self.0.push_back((now, reads));
+        }
+        while self.0.get(1).is_some_and(|(at, _)| age(*at, now) >= WINDOW) {
+            self.0.pop_front();
+        }
+    }
+
+    fn count(&self, reads: u64) -> u64 {
+        self.0.front().map_or(0, |(_, before)| reads - before)
+    }
+
+    /// How long until fewer than `cap` are left in the window.
+    fn wait(&self, now: SystemTime, reads: u64, cap: u64) -> Option<Duration> {
+        if self.count(reads) < cap {
+            return None;
+        }
+        let enough = self.0.iter().find(|(_, before)| reads - before < cap).or(self.0.back());
+        enough.map(|(at, _)| WINDOW.saturating_sub(age(*at, now)).max(Duration::from_secs(1)))
+    }
+}
+
+fn age(at: SystemTime, now: SystemTime) -> Duration {
+    now.duration_since(at).unwrap_or_default()
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Reason {
     UsedUp(Period),
@@ -149,16 +204,26 @@ enum Reason {
 
 pub struct Budget {
     month: Usage,
+    reads_per_window: u64,
     meters: Meters,
     clock: Clock,
     portion: Mutex<Portion>,
+    recent: Mutex<Recent>,
     /// Held while the ledger is written, so that callers don't all do it at once.
     writing: tokio::sync::Mutex<()>,
 }
 
 impl Budget {
-    pub fn new(month: Usage, meters: Meters, clock: Clock) -> Self {
-        Self { month, meters, clock, portion: Mutex::default(), writing: tokio::sync::Mutex::default() }
+    pub fn new(month: Usage, reads_per_window: u64, meters: Meters, clock: Clock) -> Self {
+        Self {
+            month,
+            reads_per_window,
+            meters,
+            clock,
+            portion: Mutex::default(),
+            recent: Mutex::default(),
+            writing: tokio::sync::Mutex::default(),
+        }
     }
 
     /// Whether an anonymous caller may be served. Usually answers from memory.
@@ -177,10 +242,12 @@ impl Budget {
         self.known_answer().unwrap_or(Err(Refusal::Unavailable { wait: RECHECK_UNAVAILABLE }))
     }
 
-    /// Writes down what was used beyond the last portion, if that has become much.
+    /// Notes the time, and writes down what was used beyond the last portion if
+    /// that has become much. To be called every few seconds.
     pub async fn catch_up(&self, store: &dyn ObjectStore) {
+        let _ = self.window_wait();
         let mark = self.portion().mark;
-        if self.meters.now().bytes.saturating_sub(mark.bytes) >= UNRECORDED {
+        if self.meters.now().sent.saturating_sub(mark.sent) >= UNRECORDED {
             let _ = self.admit(store).await;
         }
     }
@@ -197,9 +264,22 @@ impl Budget {
         let portion = self.portion();
         portion.day?;
         // Used, and not only written down.
-        let left = |cap: Usage, written: Usage| cap.plus(portion.mark).minus(written.plus(used));
+        let left = |cap: Usage, written: Usage| cap.minus(written.plus(used).minus(portion.mark));
         let Ledger { month, today, .. } = &portion.ledger;
         Some([(Period::Day, left(self.day(), *today)), (Period::Month, left(self.month, *month))])
+    }
+
+    /// Reads left in the current five minutes.
+    pub fn left_in_window(&self) -> u64 {
+        let recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
+        self.reads_per_window.saturating_sub(recent.count(self.meters.storage.reads.get()))
+    }
+
+    fn window_wait(&self) -> Option<Duration> {
+        let (now, reads) = ((self.clock)(), self.meters.storage.reads.get());
+        let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
+        recent.note(now, reads);
+        recent.wait(now, reads, self.reads_per_window)
     }
 
     fn day(&self) -> Usage {
@@ -212,6 +292,9 @@ impl Budget {
 
     /// `None` if the ledger has to be asked.
     fn known_answer(&self) -> Option<Result<(), Refusal>> {
+        if let Some(wait) = self.meters.storage.pause().max(self.window_wait()) {
+            return Some(Err(Refusal::StorageBusy { wait }));
+        }
         let now = (self.clock)();
         let portion = self.portion();
         if let Some((reason, until)) = portion.refused

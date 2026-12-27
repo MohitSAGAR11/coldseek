@@ -63,6 +63,11 @@ impl ApiError {
                 };
                 Self::new(StatusCode::TOO_MANY_REQUESTS, "budget_used_up", message).retry_in(wait)
             }
+            Refusal::StorageBusy { wait } => {
+                let seconds = whole_seconds(wait);
+                let message = format!("the free storage behind this demo needs a pause; try again in {seconds} s");
+                Self::new(StatusCode::TOO_MANY_REQUESTS, "storage_busy", message).retry_in(wait)
+            }
             Refusal::Unavailable { wait } => {
                 let message = "the server can't tell what is left of its free plans, so searches wait";
                 Self::new(StatusCode::SERVICE_UNAVAILABLE, "budget_unknown", message).retry_in(wait)

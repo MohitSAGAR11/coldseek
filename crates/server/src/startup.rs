@@ -14,7 +14,7 @@ use crate::{search, state::AppState};
 /// and timeouts waiting for all of its computing. More threads add no computing
 /// power, but let the operating system take turns between them.
 const MIN_THREADS: usize = 4;
-const CATCH_UP_EVERY: Duration = Duration::from_secs(60);
+const KEEP_BOOKS_EVERY: Duration = Duration::from_secs(10);
 
 pub fn runtime(cpus: usize) -> io::Result<Runtime> {
     Builder::new_multi_thread().worker_threads(cpus.max(MIN_THREADS)).enable_all().build()
@@ -40,7 +40,7 @@ pub async fn open_namespace(state: &AppState) {
 pub async fn keep_books(state: &AppState) -> ! {
     let backend = state.backend().await;
     loop {
-        tokio::time::sleep(CATCH_UP_EVERY).await;
+        tokio::time::sleep(KEEP_BOOKS_EVERY).await;
         state.budget().catch_up(backend.usage.as_ref()).await;
     }
 }

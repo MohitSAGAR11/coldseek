@@ -45,17 +45,31 @@ costs 4 requests. If something changed, the search runs again after the check.
 
 ## Monthly budget
 
-The demo must cost nothing. Cloudflare R2 gives 10 million reads a month for free. Render
-gives 5 GB of outgoing traffic a month, shared by everything in the account, and that
-includes the requests this server makes to R2. So there are two caps, and guests are
-refused when either is reached:
+The demo must cost nothing, and free plans have limits. Render sends 5 GB a month for
+free, shared by everything in the account, and that includes the requests this server
+makes to its storage. What the storage allows depends on the provider, and some don't
+publish it. So everything has a cap that can be set, and guests are refused when any of
+them is reached:
 
-| | Month | Day (an eighth) | A new search on a million papers |
+| | Default for a month | For a day | A new search on a million papers |
 |---|---|---|---|
-| Reads from storage | 8 million | 1 million | 49 on average, 131 for the dearest filter |
-| Bytes sent | 3 GB | 375 MB | 61 to 80 KB, of which the reply is 16 KB |
+| Reads from storage | 8 million | 1 million | 49 on average, 131 with the dearest filter |
+| Bytes sent | 3 GB | 375 MB | 53 KB, or 134 KB if reads are redirected |
+| Bytes downloaded | none, only counted | an eighth of the month | 2.7 MB |
 
-Bytes run out first, after about 40,000 new searches. @GZIP@
+A day gets an eighth of the month, so that one bad day doesn't use up the rest. Bytes sent
+run out first. If the provider answers every read with a redirect to a CDN, as Hugging Face
+does, 3 GB are enough for about 22,000 new searches a month and 2,800 a day. The bytes were
+measured in a container with a stand-in for the storage, not with the real provider.
+
+**Five minutes.** Storage may also limit requests over minutes. The server makes at most
+4,000 reads in any five minutes, enough for about 80 new searches, and then tells guests
+when to come back. This is kept in memory, so a restart forgets it.
+
+**If storage answers 429 or 503,** the server sends it nothing for 60 or 10 seconds. Until
+then every search is answered with 429 `storage_busy` and `Retry-After`. The S3 client
+itself ignores the header, and tries each read up to 4 more times within a few seconds
+before it reports the failure.
 
 **The ledger.** `usage/YYYY-MM.json` in the bucket holds what the month and the day have
 used so far, and nothing about visitors. Before the server uses anything, it adds the next
@@ -74,7 +88,7 @@ fast the budget is used. Days and months are in UTC.
   passed by their cost. That is written down with the next portion.
 - **If the ledger can't be read or written**, guests get 503 `budget_unknown`, and the
   server tries again after 5 seconds. The S3 token has to allow writing.
-- **Portions** start at 500 reads and 500 KB, and grow with use to 20,000 reads and 20 MB.
+- **Portions** start at 500 reads and 500 KB sent, and grow with use to 20,000 and 20 MB.
   A clean stop returns the rest. A crash loses it: one every 15 minutes, all month, would
   waste 1.5 million reads and 1.5 GB at most, but never pass a cap.
 
@@ -82,9 +96,12 @@ fast the budget is used. Days and months are in UTC.
 3 refused requests a second, all month, sends more than Render's 5 GB. It would show in the
 ledger and in `/metrics`, but only something in front of the server could stop it. The
 budget also doesn't see retries inside the S3 client, other programs that use the bucket,
-such as the bulk loader, or other services in the same Render account. That is what the
-2 million reads and 2 GB between the caps and the free limits are for. Deleting the ledger
-sets the month back to zero.
+such as the bulk loader, or other services in the same Render account. Leave room for them
+between the caps and the real limits. Deleting the ledger sets the month back to zero.
+
+`/metrics` shows what is left as `coldseek_budget_left`, and what this process has used as
+`coldseek_storage_reads_total`, `coldseek_storage_read_bytes_total` and
+`coldseek_process_sent_bytes`.
 
 ## Limits for guests
 
@@ -94,9 +111,9 @@ Whoever sends no `Authorization` header is a guest. A wrong token is a 401, not 
   answer 404 without reading anything.
 - `k` is at most 20 and a filter has at most 32 conditions, where each value of an `in`
   list counts as one. With the token it is 100 and 128 nodes.
-- Each address has an allowance of its own: 3 MB sent at once, refilled at 60 KB a minute.
-  That is about 30 new searches, then two in three minutes. A repeated search costs less.
-  People behind one address share it.
+- Each address has an allowance of its own, in bytes sent: 5 MB at once, refilled at 60 KB
+  a minute. That is about 30 new searches, then one in three minutes. A repeated search
+  costs less. People behind one address share it.
 - A search runs to its end even if the caller leaves, holds its place meanwhile, and is
   paid for in full.
 - Headers have 10 seconds to arrive and 32 KB of room. A connection that never asked for
@@ -132,8 +149,9 @@ The document id is the arXiv id. The page links to `https://arxiv.org/abs/{id}`.
 `COLDSEEK_MODEL_DIR`, `COLDSEEK_DIM` (default 256), `COLDSEEK_CACHE_MB` (default 128),
 `COLDSEEK_CORS_ORIGIN`, `COLDSEEK_NAMESPACE` (opened at startup, searched by the MCP tool, and the only one
 guests can see, default `arxiv`),
-`COLDSEEK_STORAGE_READS_PER_MONTH` (default 8000000) and
-`COLDSEEK_BYTES_SENT_PER_MONTH` (default 3000000000), see above, `PORT` (default 8080).
+`COLDSEEK_STORAGE_READS_PER_MONTH` (default 8000000), `COLDSEEK_STORAGE_READS_PER_5_MINUTES`
+(default 4000), `COLDSEEK_BYTES_SENT_PER_MONTH` (default 3000000000),
+`COLDSEEK_BYTES_FETCHED_PER_MONTH` (no cap by default), see above, `PORT` (default 8080).
 
 ## Working rules
 
