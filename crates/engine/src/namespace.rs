@@ -254,7 +254,11 @@ impl NamespaceState {
 
     pub async fn upsert(&self, docs: Vec<Document>) -> Result<u64> {
         let ops = docs.into_iter().map(|d| d.validated(self.cfg.dim).map(WalOp::Upsert)).collect::<Result<Vec<_>>>()?;
-        self.unindexed.fetch_add(ops.len() as u64, Ordering::Relaxed);
-        self.append(ops).await
+        let documents = ops.len() as u64;
+        let seq = self.append(ops).await?;
+        // Not before: a compaction subtracts what it saw here, and may only
+        // subtract documents that are sure to be in the log it reads next.
+        self.unindexed.fetch_add(documents, Ordering::Relaxed);
+        Ok(seq)
     }
 }
