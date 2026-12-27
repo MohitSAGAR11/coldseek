@@ -17,7 +17,7 @@ mod top_k;
 pub use bm25::{B, K1, MAX_QUERY_TERMS, TITLE_WEIGHT};
 pub use build::build_text;
 pub use filters::{FilterIndex, build_filters};
-pub use fuse::fuse;
+pub use fuse::{TEXT_SHARE, fuse, fuse_scores};
 pub use index::TextIndex;
 pub use tail::{CorpusStats, score_docs};
 pub use tokenize::tokenize;
