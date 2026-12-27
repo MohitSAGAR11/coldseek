@@ -3,7 +3,9 @@
 //! MinIO's community edition is archived and published as source only, so there is
 //! no container image to pull. This was written against the pinned version below,
 //! built with Go. MinIO is AGPL: use it as an external server, never commit it.
-//! It is a stand-in. The last check before a release is these tests against R2.
+//! It is a stand-in. Run these tests against the real service before trusting it
+//! with data, by setting the variables below to its values. They write a few
+//! megabytes under `ns/` with random names, and delete only part of it.
 //!
 //! ```text
 //! export GOBIN="$PWD/target/minio/bin" GOFLAGS=-p=4 CGO_ENABLED=0
@@ -15,17 +17,17 @@
 //!
 //! export COLDSEEK_STORE=s3 S3_ENDPOINT=http://127.0.0.1:19400 S3_BUCKET=coldseek S3_ALLOW_HTTP=true
 //! export S3_REGION=us-east-1 S3_ACCESS_KEY_ID=coldseek S3_SECRET_ACCESS_KEY=coldseek-test
-//! cargo test -p coldseek-storage --test minio -- --ignored
+//! cargo test -p coldseek-storage --test s3 -- --ignored --nocapture
 //! ```
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use coldseek_core::{BlobReader, Error, Manifest, WalOp, keys::Namespace};
 use coldseek_storage::{
     BlockCache, FaultPlan, FaultStore, ManifestStore, WalConfig, WalReader, WalWriter, store_from_env,
 };
-use futures::future::join_all;
+use futures::{StreamExt, future::join_all, stream};
 use object_store::{Error as StoreError, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion, path::Path};
 
 /// Every test gets its own namespace, so the test can be repeated on one server.
@@ -141,4 +143,106 @@ async fn ranges_are_exact_or_an_error() {
     assert!(matches!(reader.read_range(&key, 5..15).await, Err(Error::Corrupt(_))));
     assert!(reader.read_range(&key, 15..20).await.is_err());
     assert!(matches!(reader.read_range("nope", 0..1).await, Err(Error::NotFound(_))));
+}
+
+/// Some services answer reads from a cache that lags behind. The log and the
+/// manifest would then hide acknowledged writes, so such a service can't be used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real S3 server, see the top of this file"]
+async fn a_read_never_returns_an_older_version() {
+    const ROUNDS: usize = 40;
+    let (writer, ns) = setup("newest");
+    // A second client has its own connections, as another server would.
+    let reader = store_from_env().unwrap();
+    let key = Path::from(ns.manifest());
+    let mut version: UpdateVersion =
+        writer.put_opts(&key, "version 0".into(), PutMode::Create.into()).await.unwrap().into();
+    let mut problems = Vec::new();
+    for round in 1..=ROUNDS {
+        let body = format!("version {round}");
+        let mode = PutMode::Update(version.clone());
+        version = writer.put_opts(&key, body.clone().into(), mode.into()).await.unwrap().into();
+        for found in join_all([&reader, &writer, &reader, &writer].map(|store| store.get(&key))).await {
+            let found = found.unwrap();
+            let tag = found.meta.e_tag.clone();
+            let bytes = found.bytes().await.unwrap();
+            if bytes != body {
+                problems.push(format!("round {round}: read {bytes:?}"));
+            }
+            if tag != version.e_tag {
+                problems.push(format!("round {round}: GET says ETag {tag:?}, PUT said {:?}", version.e_tag));
+            }
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "{} of {} reads: {:#?}",
+        problems.len(),
+        ROUNDS * 4,
+        &problems[..problems.len().min(6)]
+    );
+}
+
+/// Readers ask for the next log position before it exists. If "not found" were
+/// cached, the entry would stay invisible after it was acknowledged.
+#[tokio::test]
+#[ignore = "needs a real S3 server, see the top of this file"]
+async fn a_key_is_found_as_soon_as_it_exists_and_gone_once_deleted() {
+    const ROUNDS: u64 = 15;
+    let (writer, ns) = setup("appears");
+    let reader = store_from_env().unwrap();
+    let missing = |r: object_store::Result<_>| matches!(r, Err(StoreError::NotFound { .. }));
+    for seq in 1..=ROUNDS {
+        let key = Path::from(ns.wal(seq));
+        assert!(missing(reader.get(&key).await), "round {seq}: a key nobody wrote");
+        writer.put_opts(&key, "entry".into(), PutMode::Create.into()).await.unwrap();
+        let found = reader.get(&key).await.unwrap_or_else(|e| panic!("round {seq}: just written, but {e}"));
+        assert_eq!(found.bytes().await.unwrap(), "entry");
+
+        writer.delete(&key).await.unwrap();
+        assert!(missing(reader.get(&key).await), "round {seq}: a deleted key");
+        writer.put_opts(&key, "again".into(), PutMode::Create.into()).await.unwrap();
+        assert_eq!(reader.get(&key).await.unwrap().bytes().await.unwrap(), "again", "round {seq}");
+    }
+}
+
+/// Segments are uploaded in parts and then read in small pieces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real S3 server, see the top of this file"]
+async fn an_upload_in_parts_can_be_read_in_pieces() {
+    const PART: usize = 16 << 20;
+    const LEN: usize = PART + (2 << 20);
+    let (store, ns) = setup("parts");
+    let key = Path::from(ns.segment_file("s", "large"));
+    // Every 4 bytes hold their own position, so a wrong offset is noticed.
+    let data: Vec<u8> = (0..LEN as u32 / 4).flat_map(u32::to_le_bytes).collect();
+    let started = Instant::now();
+    let mut upload = store.put_multipart(&key).await.unwrap();
+    for part in data.chunks(PART) {
+        upload.put_part(part.to_vec().into()).await.unwrap();
+    }
+    upload.complete().await.unwrap();
+    println!("uploaded {} MB in {:.1?}", LEN >> 20, started.elapsed());
+
+    let piece = |i: usize| (i * 547_001 % (LEN - 65_536)) as u64;
+    let mut starts: Vec<u64> = (0..64).map(piece).collect();
+    starts.push(PART as u64 - 100);
+    for (name, starts) in [("one at a time", &starts[..12]), ("32 at once", &starts[..])] {
+        let read = |start: u64| {
+            let (store, key) = (&store, &key);
+            async move {
+                let since = Instant::now();
+                let bytes = store.get_range(key, start..start + 65_536).await.unwrap();
+                (start, bytes, since.elapsed())
+            }
+        };
+        let width = if name == "32 at once" { 32 } else { 1 };
+        let results: Vec<_> = stream::iter(starts.iter().copied()).map(read).buffer_unordered(width).collect().await;
+        for (start, bytes, _) in &results {
+            assert_eq!(bytes[..], data[*start as usize..*start as usize + 65_536], "at {start}");
+        }
+        let mut times: Vec<_> = results.iter().map(|r| r.2).collect();
+        times.sort_unstable();
+        println!("64 KB reads, {name}: median {:.0?}, slowest {:.0?}", times[times.len() / 2], times[times.len() - 1]);
+    }
 }
