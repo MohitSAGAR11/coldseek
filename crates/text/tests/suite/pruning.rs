@@ -20,7 +20,7 @@ fn foreign_stats(rng: &mut Rng, own: &CorpusStats) -> CorpusStats {
     let docs = 1 + rng.below(1_000_000);
     let average = [1, 5, 20, 500][rng.below(4) as usize];
     let doc_freq = own.doc_freq.keys().map(|t| (t.clone(), rng.below(docs))).collect();
-    own.clone().merge(&CorpusStats { docs, tokens: docs * average, doc_freq })
+    own.clone().merge(&CorpusStats { docs, tokens: docs * average, doc_freq, title_terms: 0 })
 }
 
 fn random_allow(rng: &mut Rng, rows: u32) -> Option<RoaringBitmap> {
@@ -38,7 +38,7 @@ async fn compare(rng: &mut Rng, seed: u64, docs: &[(&str, &str)], blobs: &coldse
     let allow = random_allow(rng, docs.len() as u32);
     let k = [1, 10, 100, 5000][rng.below(4) as usize];
     let reads = blobs.calls().len();
-    let pruned = index.search(blobs, &query, &stats, k, allow.as_ref()).await.unwrap();
+    let pruned = index.search(blobs, &query, &stats, k, allow.as_ref()).await.unwrap().ranked;
     assert!(blobs.calls().len() <= reads + 1, "at most one read per search");
     let full = exhaustive(&query, &stats, docs, k, |row| allow.as_ref().is_none_or(|a| a.contains(row)));
     assert_eq!(pruned, full, "seed {seed} query {query:?} k {k} allow {:?}", allow.map(|a| a.len()));
@@ -75,7 +75,7 @@ async fn tight_bounds_and_ties_across_many_windows() {
             let own = index.stats(&query);
             let stats = if rng.below(2) == 0 { foreign_stats(&mut rng, &own) } else { own };
             let k = 1 + rng.below(60) as usize;
-            let hits = index.search(&blobs, &query, &stats, k, None).await.unwrap();
+            let hits = index.search(&blobs, &query, &stats, k, None).await.unwrap().ranked;
             assert_eq!(hits, exhaustive(&query, &stats, &docs, k, |_| true), "seed {seed} query {query:?} k {k}");
         }
     }
@@ -92,7 +92,7 @@ async fn huge_term_frequencies_are_not_pruned_away() {
     let query = vec!["cat".to_owned()];
     let own = index.stats(&query);
     let stats = CorpusStats { tokens: own.docs * 100_000, ..own };
-    let hits = index.search(&blobs, &query, &stats, 1, None).await.unwrap();
+    let hits = index.search(&blobs, &query, &stats, 1, None).await.unwrap().ranked;
     assert_eq!(hits[0].row, 9000);
     assert_eq!(hits, exhaustive(&query, &stats, &docs, 1, |_| true));
 }

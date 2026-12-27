@@ -26,7 +26,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use coldseek_core::{Attrs, FileRef, MemBlobs, ScoredRow};
 use coldseek_engine::FUSION_DEPTH;
-use coldseek_text::{TEXT_SHARE, TextIndex, build_text, fuse_scores, tokenize};
+use coldseek_text::{TEXT_SHARE, TextHits, TextIndex, build_text, fuse_scores, titles_first, tokenize};
 use coldseek_vector::{Matrix, exact};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use rayon::prelude::*;
@@ -106,7 +106,7 @@ struct Collection {
 /// Both rankings of one query, `DEEP` long unless fewer documents match.
 struct Rankings {
     vector: Vec<ScoredRow>,
-    text: Vec<ScoredRow>,
+    text: TextHits,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -358,12 +358,13 @@ impl Method {
         let depth = k.max(FUSION_DEPTH);
         let list =
             |hits: &[ScoredRow]| -> Vec<(u32, f32)> { hits.iter().take(depth).map(|h| (h.row, h.score)).collect() };
-        let (vector, text) = (list(&rankings.vector), list(&rankings.text));
+        let (vector, text) = (list(&rankings.vector), list(&rankings.text.ranked));
+        let titled = list(&rankings.text.titled);
         let ranked = match self {
             Self::Vector => vector,
-            Self::Text => text,
+            Self::Text => titles_first(&titled, text),
             Self::RankFusion => rank_fusion(&[vector, text]),
-            Self::Hybrid(share) => fuse_scores(&vector, &text, depth, share),
+            Self::Hybrid(share) => titles_first(&titled, fuse_scores(&vector, &text, depth, share)),
         };
         ranked.into_iter().take(k).map(|(row, _)| row).collect()
     }
@@ -417,11 +418,12 @@ impl Outcome {
 }
 
 /// One file per half and ranking, with the lines trec_eval and similar tools
-/// read: `query Q0 document rank score tag`.
+/// read: `query Q0 document rank score tag`. Title matches are not moved up here.
 fn write_runs(dir: &Path, collection: &Collection, rankings: &[Rankings]) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     for (part, part_name) in [(Part::Tune, "tune"), (Part::Test, "test")] {
-        for (tag, pick) in [("vector", (|r| &r.vector) as fn(&Rankings) -> &[ScoredRow]), ("text", |r| &r.text)] {
+        let lists = [("vector", (|r| &r.vector) as fn(&Rankings) -> &[ScoredRow]), ("text", |r| &r.text.ranked)];
+        for (tag, pick) in lists {
             let path = dir.join(format!("{}.{}.{tag}.run", collection.name, part_name));
             let file = File::create(&path).with_context(|| format!("creating {}", path.display()))?;
             let mut out = BufWriter::new(file);
@@ -572,7 +574,7 @@ mod tests {
     fn rankings(vector: &[(u32, f32)], text: &[(u32, f32)]) -> Rankings {
         let hits =
             |list: &[(u32, f32)]| list.iter().map(|(row, score)| ScoredRow { row: *row, score: *score }).collect();
-        Rankings { vector: hits(vector), text: hits(text) }
+        Rankings { vector: hits(vector), text: TextHits { ranked: hits(text), titled: vec![] } }
     }
 
     #[test]
@@ -585,6 +587,15 @@ mod tests {
         // By score, 2 is as good as 0 to one search and nothing to the other.
         assert_eq!(Method::Hybrid(0.6).top(&r, 10), [1, 2, 0]);
         assert_eq!(Method::Hybrid(0.0).top(&r, 10), [0, 2, 1]);
+    }
+
+    #[test]
+    fn title_matches_lead_wherever_the_engine_puts_them_first() {
+        let mut r = rankings(&[(0, 0.9), (2, 0.85)], &[(1, 9.0), (2, 1.0)]);
+        r.text.titled = vec![ScoredRow { row: 7, score: 0.1 }];
+        assert_eq!(Method::Text.top(&r, 10), [7, 1, 2]);
+        assert_eq!(Method::Hybrid(0.6).top(&r, 10)[0], 7);
+        assert!(!Method::Vector.top(&r, 10).contains(&7));
     }
 
     #[test]
@@ -652,7 +663,10 @@ mod tests {
         let found = rank(&collection, &encode).await.unwrap();
 
         assert_eq!(found.iter().map(|r| r.vector[0].row).collect::<Vec<_>>(), [0, 2]);
-        assert_eq!(found.iter().map(|r| r.text.iter().map(|h| h.row).collect()).collect::<Vec<Vec<u32>>>(), [[0], [2]]);
+        assert_eq!(
+            found.iter().map(|r| r.text.ranked.iter().map(|h| h.row).collect()).collect::<Vec<Vec<u32>>>(),
+            [[0], [2]]
+        );
 
         let runs = tempfile::tempdir().unwrap();
         write_runs(runs.path(), &collection, &found).unwrap();

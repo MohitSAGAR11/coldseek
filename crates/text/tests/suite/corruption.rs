@@ -16,7 +16,7 @@ async fn search_all(built: &BuiltFile, terms: &[String]) -> Result<Vec<Vec<Score
     let mut out = Vec::new();
     for term in terms {
         let query = std::slice::from_ref(term);
-        out.push(index.search(&blobs, query, &index.stats(query), 5, None).await?);
+        out.push(index.search(&blobs, query, &index.stats(query), 5, None).await?.ranked);
     }
     Ok(out)
 }

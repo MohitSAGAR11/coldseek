@@ -42,3 +42,17 @@ pub fn fuse_scores<Key: Clone + Eq + Hash + Ord>(
     fused.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     fused
 }
+
+/// Moves title matches to the front. Both lists are sorted best first. The rest
+/// keep their order and scores, so one match cannot distort the other results.
+///
+/// This runs after fusion. A title match lifted within the keyword list instead
+/// would shrink every other keyword score when the list is scaled.
+pub fn titles_first<Key: Clone + Eq>(titled: &[(Key, f32)], ranked: Vec<(Key, f32)>) -> Vec<(Key, f32)> {
+    let best = ranked.first().map_or(0.0, |(_, score)| *score);
+    // Above all others, so that a higher score still means a better place.
+    let lifted = titled.iter().map(|(key, score)| (key.clone(), best + score));
+    let is_titled = |key: &Key| titled.iter().any(|(other, _)| other == key);
+    let rest = ranked.into_iter().filter(|(key, _)| !is_titled(key));
+    lifted.chain(rest).collect()
+}
