@@ -77,7 +77,7 @@ impl Default for Limits {
                 any: Rate { burst: 60, per_minute: 300 },
                 search: Rate { burst: 20, per_minute: 30 },
                 fresh: Rate { burst: 5, per_minute: 6 },
-                // About 30 different searches at once, then one in three minutes. An
+                // About 25 different searches at once, then one in three minutes. An
                 // address that never stops gets a quarter of the day's share.
                 sent: SentRate { burst: 5_000_000, per_minute: 60_000 },
             },

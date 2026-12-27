@@ -116,7 +116,7 @@ Whoever sends no `Authorization` header is a guest. A wrong token is a 401, not 
 - `k` is at most 20 and a filter has at most 32 conditions, where each value of an `in`
   list counts as one. With the token it is 100 and 128 nodes.
 - Each address has an allowance of its own, in bytes sent: 5 MB at once, refilled at 60 KB
-  a minute. That is about 30 new searches, then one in three minutes. A repeated search
+  a minute. That is about 25 new searches, then one in three minutes. A repeated search
   costs less. People behind one address share it.
 - A search runs to its end even if the caller leaves, holds its place meanwhile, and is
   paid for in full.
