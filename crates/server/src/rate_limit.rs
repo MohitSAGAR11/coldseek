@@ -14,6 +14,9 @@ use std::{
 use crate::client_ip::ClientKey;
 
 const SWEEP_EVERY: Duration = Duration::from_secs(1);
+/// How many callers' allowance of bytes a whole IPv6 network has. One caller gets a
+/// quarter of the day's share, so two leave half of it to everyone else.
+const NETWORK_SHARES: u64 = 2;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Rate {
@@ -28,12 +31,12 @@ pub struct Rates {
     pub search: Rate,
     /// Searches that skip the cache. They count under `search` as well.
     pub fresh: Rate,
-    /// What serving one caller may send, so that nobody uses up what all share.
+    /// What serving one guest may send, so that nobody uses up what all share.
     pub sent: SentRate,
 }
 
 /// In bytes, and paid afterwards, because what a search costs is known only then.
-/// Whoever still has something left may start another, and can end up in debt.
+/// Whoever still has something left may ask again, and can end up in debt.
 #[derive(Debug, Clone, Copy)]
 pub struct SentRate {
     pub burst: u64,
@@ -54,6 +57,9 @@ impl SentRate {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cost {
+    /// Any request with the admin token. The owner may share an address with
+    /// someone in debt, and must still get in.
+    Owner,
     Any,
     Search,
     FreshSearch,
@@ -62,6 +68,7 @@ pub enum Cost {
 impl Cost {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Owner => "owner",
             Self::Any => "any",
             Self::Search => "search",
             Self::FreshSearch => "fresh_search",
@@ -129,6 +136,11 @@ impl RateLimiter {
     }
 
     pub fn check_at(&self, client: ClientKey, cost: Cost, now: Instant) -> Result<(), Duration> {
+        if cost != Cost::Owner
+            && let Some(network) = client.network()
+        {
+            self.update(network, now, |old| self.rates.sent.wait(old.sent, now).map_or(Ok(old), Err))?;
+        }
         self.update(client, now, |old| self.spend(old, cost, now))
     }
 
@@ -138,6 +150,13 @@ impl RateLimiter {
     }
 
     pub fn charge_at(&self, client: ClientKey, bytes: u64, now: Instant) {
+        self.owe(client, bytes, now);
+        if let Some(network) = client.network() {
+            self.owe(network, bytes / NETWORK_SHARES, now);
+        }
+    }
+
+    fn owe(&self, client: ClientKey, bytes: u64, now: Instant) {
         let cost = self.rates.sent.time_for(bytes);
         // A bill too long for the clock to hold is not worth more than this one.
         let later = |sent: Instant| sent.max(now).checked_add(cost).unwrap_or(sent);
@@ -167,10 +186,12 @@ impl RateLimiter {
     /// Every bucket has to allow the request before any of them is charged.
     fn spend(&self, old: Buckets, cost: Cost, now: Instant) -> Result<Buckets, Duration> {
         let rates = &self.rates;
-        if cost == Cost::Any {
+        if cost != Cost::Owner {
+            rates.sent.wait(old.sent, now).map_or(Ok(()), Err)?;
+        }
+        if matches!(cost, Cost::Owner | Cost::Any) {
             return Ok(Buckets { any: rates.any.spend(old.any, now)?, ..old });
         }
-        rates.sent.wait(old.sent, now).map_or(Ok(()), Err)?;
         let search = rates.search.spend(old.search, now)?;
         let fresh = if cost == Cost::FreshSearch { rates.fresh.spend(old.fresh, now)? } else { old.fresh };
         Ok(Buckets { search, fresh, ..old })

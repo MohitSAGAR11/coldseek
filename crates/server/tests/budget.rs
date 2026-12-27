@@ -19,7 +19,7 @@ use coldseek_server::{
     meter::Meter,
     traffic::{SENT_PER_READ, Traffic, sent_in},
 };
-use common::{App, Behave, METERED, Reply, app_with, from_visitor, request, with_header};
+use common::{App, Behave, METERED, Reply, VISITOR, app_with, from_visitor, mcp_request, request};
 use futures::future::join_all;
 use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory};
 use prometheus_client::metrics::counter::Counter;
@@ -346,11 +346,32 @@ async fn a_new_month_does_not_inherit_the_old_portion() {
     assert_eq!(world.ledger("2026-12").await.unwrap().month.reads, LEAST_PORTION.reads);
 }
 
-/// Counts writes, and fails on demand.
+/// Otherwise an hour of slow storage could write down more than a whole day may use.
+#[tokio::test(start_paused = true)]
+async fn a_write_that_took_too_long_but_worked_is_counted_once() {
+    let bucket = Arc::new(Flaky::default());
+    let world = World { bucket: bucket.clone(), ..World::new("2026-12-01T10:00", reads(8_000_000)) };
+    let server = world.start();
+    for used in [0, LEAST_PORTION.reads] {
+        server.use_up(used);
+        bucket.slow.store(true, Ordering::SeqCst);
+        let refused = server.budget.admit(world.bucket.as_ref()).await;
+        assert!(matches!(refused, Err(Refusal::Unavailable { .. })), "{refused:?}");
+        bucket.slow.store(false, Ordering::SeqCst);
+        world.pass(Duration::from_secs(5));
+        assert_eq!(server.budget.admit(world.bucket.as_ref()).await, Ok(()));
+        assert_eq!(world.ledger("2026-12").await.unwrap().month.reads, used + LEAST_PORTION.reads);
+    }
+    server.budget.give_back(world.bucket.as_ref()).await;
+    assert_eq!(world.ledger("2026-12").await.unwrap().month.reads, LEAST_PORTION.reads);
+}
+
+/// Counts writes, and fails or keeps its caller waiting on demand.
 #[derive(Debug, Default)]
 struct Flaky {
     inner: InMemory,
     broken: AtomicBool,
+    slow: AtomicBool,
     tries: AtomicUsize,
     writes: AtomicUsize,
 }
@@ -382,7 +403,11 @@ impl ObjectStore for Flaky {
     ) -> object_store::Result<object_store::PutResult> {
         self.act().await?;
         self.writes.fetch_add(1, Ordering::SeqCst);
-        self.inner.put_opts(at, payload, options).await
+        let done = self.inner.put_opts(at, payload, options).await;
+        if self.slow.load(Ordering::SeqCst) {
+            tokio::time::sleep(MINUTE).await;
+        }
+        done
     }
     async fn put_multipart_opts(
         &self,
@@ -491,9 +516,7 @@ async fn searches_statistics_and_the_mcp_tool_draw_on_one_budget() {
     let call = || {
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                           "params": {"name": "search_papers", "arguments": {"query": "cold storage"}}});
-        let accept = "application/json, text/event-stream";
-        let request = with_header(request(Method::POST, "/mcp", body.to_string()), "accept", accept);
-        with_header(request, "host", "coldseek.onrender.com")
+        mcp_request(VISITOR, body.to_string())
     };
     for first in 0..3 {
         let app = tight(Behave::Answer);
@@ -505,9 +528,7 @@ async fn searches_statistics_and_the_mcp_tool_draw_on_one_budget() {
         assert_eq!(served, StatusCode::OK);
         assert_used_up(&search(&app, 2).await);
         assert_used_up(&app.send(stats()).await);
-        let refused = app.send(call()).await.json();
-        assert_eq!(refused["result"]["isError"], true, "{refused}");
-        assert!(refused["result"]["content"][0]["text"].as_str().unwrap().contains("free"), "{refused}");
+        assert_used_up(&app.send(call()).await);
         assert_eq!(app.engine.searches.lock().unwrap().len() + app.engine.opened.lock().unwrap().len(), 1);
     }
 }

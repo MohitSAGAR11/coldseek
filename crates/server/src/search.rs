@@ -236,7 +236,7 @@ fn admit_caller(state: &AppState, caller: Caller, ns: &Namespace, cost: Cost) ->
 }
 
 /// Makes sure the free plans have something left for a guest.
-async fn admit(state: &AppState, backend: &Backend) -> Result<(), ApiError> {
+pub async fn admit(state: &AppState, backend: &Backend) -> Result<(), ApiError> {
     state.budget().admit(backend.usage.as_ref()).await.map_err(|refusal| {
         state.metrics().rate_limited("budget");
         ApiError::no_budget(refusal)

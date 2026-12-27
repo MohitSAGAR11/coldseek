@@ -91,7 +91,8 @@ moment. Days and months are in UTC.
 - **Searches that are already running finish.** At most 8 run at once, so a cap can be
   passed by their cost. That is written down with the next portion.
 - **If the ledger can't be read or written**, guests get 503 `budget_unknown`, and the
-  server tries again after 5 seconds. The S3 token has to allow writing.
+  server tries again after 5 seconds. The S3 token has to allow writing. A write that took
+  longer than 5 seconds but worked is recognized by the next one, and not counted twice.
 - **Portions** start at 500 reads and 500 KB sent, and grow with use to 20,000 and 20 MB.
   A clean stop returns the rest. A crash loses it: one every 15 minutes, all month, would
   waste 1.5 million reads and 1.5 GB at most, but never pass a cap.
@@ -117,7 +118,11 @@ Whoever sends no `Authorization` header is a guest. A wrong token is a 401, not 
   list counts as one. With the token it is 100 and 128 nodes.
 - Each address has an allowance of its own, in bytes sent: 5 MB at once, refilled at 60 KB
   a minute. That is about 25 new searches, then one in three minutes. A repeated search
-  costs less. People behind one address share it.
+  costs less. People behind one address share it. Every reply counts, and without any
+  allowance left every request is refused, except `/healthz`, preflights and the owner's.
+- An IPv6 address counts as its /64. All of a /48 together has twice the allowance.
+- `/mcp` refuses ids and `Mcp-*` headers over 128 characters, because replies repeat them,
+  and refuses everything once the budget is used up.
 - A search runs to its end even if the caller leaves, holds its place meanwhile, and is
   paid for in full.
 - A search may take 15 seconds, or 50 while the server is still opening the index.

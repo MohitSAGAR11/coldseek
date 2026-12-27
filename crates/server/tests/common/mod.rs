@@ -260,6 +260,13 @@ pub fn with_header(mut request: Request<Body>, name: &'static str, value: &str) 
     request
 }
 
+/// As an MCP client sends it.
+pub fn mcp_request(forwarded: &str, body: impl Into<Body>) -> Request<Body> {
+    let request = from_visitor(forwarded, Method::POST, "/mcp", body);
+    let request = with_header(request, "accept", "application/json, text/event-stream");
+    with_header(request, "host", "coldseek.onrender.com")
+}
+
 impl App {
     pub fn finish_starting(&self) {
         let (service, embedder, usage) = (self.engine.clone(), self.embedder.clone(), self.usage.clone());

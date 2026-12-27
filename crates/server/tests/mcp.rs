@@ -5,12 +5,11 @@ mod common;
 use axum::http::{Method, StatusCode};
 use coldseek_core::{AttrValue, Error, Filter};
 use coldseek_server::rate_limit::Rate;
-use common::{App, Behave, Reply, SECRET, app, app_with, long_text, request, with_header};
+use common::{App, Behave, Reply, SECRET, VISITOR, app, app_with, long_text, mcp_request, request, with_header};
 use serde_json::{Value, json};
 
 async fn post(app: &App, body: String) -> Reply {
-    let request = with_header(request(Method::POST, "/mcp", body), "accept", "application/json, text/event-stream");
-    app.send(with_header(request, "host", "coldseek.onrender.com")).await
+    app.send(mcp_request(VISITOR, body)).await
 }
 
 async fn rpc(app: &App, method: &str, params: Value) -> Value {

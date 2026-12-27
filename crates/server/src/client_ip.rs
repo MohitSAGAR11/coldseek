@@ -60,13 +60,30 @@ const CLOUDFLARE_V6: [(Ipv6Addr, u32); 7] = [
 /// What the rate limiter counts by. An IPv6 customer controls a whole /64, so
 /// counting single addresses would let one machine look like billions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ClientKey(IpAddr);
+pub struct ClientKey {
+    first: IpAddr,
+    bits: u32,
+}
 
 impl ClientKey {
     pub fn new(ip: IpAddr) -> Self {
         match ip.to_canonical() {
-            IpAddr::V6(v6) => Self(IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 64)))),
-            v4 => Self(v4),
+            IpAddr::V6(v6) => Self::block(v6, 64),
+            v4 => Self { first: v4, bits: 32 },
+        }
+    }
+
+    fn block(ip: Ipv6Addr, bits: u32) -> Self {
+        Self { first: IpAddr::V6(Ipv6Addr::from_bits(ip.to_bits() & (u128::MAX << (128 - bits)))), bits }
+    }
+
+    /// The /48 an IPv6 caller is in. One customer can have all of it, which is
+    /// 65,536 callers. But it can also be thousands of phones, so it is counted
+    /// besides the /64 and not instead.
+    pub fn network(self) -> Option<Self> {
+        match self.first {
+            IpAddr::V6(first) => Some(Self::block(first, 48)),
+            IpAddr::V4(_) => None,
         }
     }
 

@@ -3,7 +3,13 @@
 
 use std::sync::Arc;
 
-use axum::http::request::Parts;
+use axum::{
+    body::Body,
+    extract::{Request, State},
+    http::{HeaderName, HeaderValue, request::Parts},
+    middleware::Next,
+    response::Response,
+};
 use coldseek_core::{AttrValue, Filter, service::SearchHit};
 use rmcp::{
     Json, ServerHandler,
@@ -19,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     client_ip::ClientKey,
     error::ApiError,
+    extract::whole_body,
     search::{self, Caller, SearchParams},
     state::AppState,
 };
@@ -26,6 +33,8 @@ use crate::{
 const DEFAULT_PAPERS: usize = 5;
 /// Lower than the HTTP cap: every abstract lands in a model's context window.
 const MAX_PAPERS: usize = 20;
+/// For ids and headers. Clients number their messages, or use a UUID.
+const MAX_REPEATED: usize = 128;
 
 pub type McpService = StreamableHttpService<PaperTools, NeverSessionManager>;
 
@@ -39,6 +48,34 @@ pub fn service(state: AppState) -> McpService {
         // its host name is only known after deployment.
         .disable_allowed_hosts();
     StreamableHttpService::new(move || Ok(PaperTools { state: state.clone() }), Arc::default(), config)
+}
+
+/// The part of a message that comes back in every reply to it.
+#[derive(Deserialize)]
+struct Envelope {
+    #[serde(default)]
+    id: serde_json::Value,
+}
+
+/// Refuses what costs bytes without being a search. Replies repeat the id and the
+/// `Mcp-*` headers, so long ones would make this server send whatever it is sent.
+pub async fn guard(State(state): State<AppState>, request: Request, next: Next) -> Result<Response, ApiError> {
+    if state.is_ready() {
+        search::admit(&state, state.backend().await).await?;
+    }
+    let is_long =
+        |(name, value): (&HeaderName, &HeaderValue)| name.as_str().starts_with("mcp-") && value.len() > MAX_REPEATED;
+    if request.headers().iter().any(is_long) {
+        return Err(ApiError::invalid(format!("Mcp-* headers can have {MAX_REPEATED} characters")));
+    }
+    let (parts, body) = request.into_parts();
+    let bytes = whole_body(Request::from_parts(parts.clone(), body), &state).await?;
+    let message: Envelope =
+        serde_json::from_slice(&bytes).map_err(|_| ApiError::invalid("the body is not a JSON-RPC message"))?;
+    if message.id.to_string().len() > MAX_REPEATED {
+        return Err(ApiError::invalid(format!("the id can have {MAX_REPEATED} characters")));
+    }
+    Ok(next.run(Request::from_parts(parts, Body::from(bytes))).await)
 }
 
 #[derive(Clone)]

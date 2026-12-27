@@ -155,6 +155,24 @@ fn a_caller_who_used_much_waits_until_it_is_paid_off() {
     assert!(ask(3, 1_000_000).is_err());
 }
 
+/// Whoever has a /48 could otherwise use a new /64 for each request.
+#[test]
+fn an_ipv6_network_has_twice_the_allowance_of_one_visitor() {
+    let limiter = limiter(100);
+    let start = Instant::now();
+    let v6 = |ip: &str| ClientKey::new(ip.parse().unwrap());
+    let ask = |ip: &str, cost| limiter.check_at(v6(ip), cost, start);
+    limiter.charge_at(v6("2001:db8:1::1"), 1_500, start);
+    assert!(ask("2001:db8:1::1", Cost::Any).is_err());
+    assert_eq!(ask("2001:db8:1:7::1", Cost::Any), Ok(()), "a neighbour has an allowance of its own");
+    limiter.charge_at(v6("2001:db8:1:7::1"), 700, start);
+    for cost in [Cost::Any, Cost::Search] {
+        assert_eq!(ask("2001:db8:1:8::1", cost), Err(Duration::from_secs(100)));
+        assert_eq!(ask("2001:db8:2:8::1", cost), Ok(()), "another network");
+    }
+    assert_eq!(ask("2001:db8:1:8::1", Cost::Owner), Ok(()));
+}
+
 /// A real visitor tries about 20 different searches in a few minutes. Someone who
 /// never stops must leave most of the day's share to others.
 #[test]

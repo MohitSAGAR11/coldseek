@@ -33,11 +33,12 @@ const COMPRESS_FROM: u16 = 1_000;
 /// Expects a `ConnectInfo<SocketAddr>` on each request, as `serve::serve` adds.
 pub fn router(state: AppState, config: &Config) -> Router {
     let limits = &config.limits;
+    let guard = middleware::from_fn_with_state(state.clone(), mcp::guard);
     let reads = Router::new()
         .route("/v1/ns/{ns}/search", post(search::handle))
+        .route("/mcp", post_service(mcp::service(state.clone())).route_layer(guard))
         .layer(DefaultBodyLimit::max(limits.search_body_bytes))
-        .route("/v1/ns/{ns}/stats", get(search::stats))
-        .route("/mcp", post_service(mcp::service(state.clone())));
+        .route("/v1/ns/{ns}/stats", get(search::stats));
     // The route layer runs only for these routes, so an unknown path stays a 404.
     let owner = Router::new()
         .route("/metrics", get(metrics::handle))
@@ -107,7 +108,8 @@ async fn identify(
     next: Next,
 ) -> Response {
     let client = ClientKey::identify(peer.ip(), request.headers());
-    if let Err(error) = search::limit(&state, client, Cost::Any) {
+    let is_owner = auth::is_owner(&state, request.headers()).unwrap_or(false);
+    if let Err(error) = search::limit(&state, client, if is_owner { Cost::Owner } else { Cost::Any }) {
         return error.into_response();
     }
     request.extensions_mut().insert(client);

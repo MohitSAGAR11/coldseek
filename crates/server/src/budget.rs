@@ -159,6 +159,22 @@ struct Portion {
     mark: Usage,
     ledger: Ledger,
     refused: Option<(Reason, SystemTime)>,
+    /// Ledgers sent since the last known outcome, with the mark each stands for.
+    unsure: Vec<(Ledger, Usage)>,
+}
+
+impl Portion {
+    fn may_land(&mut self, ledger: Ledger, mark: Usage) {
+        if self.unsure.len() == ATTEMPTS as usize {
+            self.unsure.remove(0);
+        }
+        self.unsure.push((ledger, mark));
+    }
+
+    /// The mark, if this ledger is one of ours whose outcome wasn't known.
+    fn landed(&self, ledger: &Ledger) -> Option<Usage> {
+        self.unsure.iter().find(|(sent, _)| sent == ledger).map(|(_, mark)| *mark)
+    }
 }
 
 /// How many reads had been made at some moments of the last five minutes. The
@@ -324,8 +340,9 @@ impl Budget {
 
     /// Returns the period whose cap is reached, if one is.
     ///
-    /// If a write fails, or its outcome is unknown, the portion is not used. At
-    /// worst the ledger then holds more than was used, never less.
+    /// If a write fails, or its outcome is unknown, the portion is not used. The next
+    /// call sees whether it is there after all. At worst the ledger then holds more
+    /// than was used, never less.
     async fn move_mark(&self, store: &dyn ObjectStore, portion: Usage) -> Result<Option<Period>, Error> {
         let day = date((self.clock)());
         let used = self.meters.now();
@@ -334,18 +351,23 @@ impl Budget {
             (portion.day, portion.mark)
         };
         // Yesterday's portion ends with yesterday. What was used beyond it is today's.
-        let from = if last_day == Some(day) { mark } else { mark.each(used, u64::min) };
+        let mut from = if last_day == Some(day) { mark } else { mark.each(used, u64::min) };
         for _ in 0..ATTEMPTS {
             let (ledger, version) = read(store, day).await?;
+            from = self.portion().landed(&ledger).unwrap_or(from);
             let left = |cap: Usage, written: Usage| from.plus(cap.minus(written));
             let (today, month) = (left(self.day(), ledger.today), left(self.month, ledger.month));
             // At least what is used already. That can't be undone.
             let to = used.plus(portion).each(today, u64::min).each(month, u64::min).each(used, u64::max);
             let next = ledger.clone().moved(from, to);
-            if next != ledger && !replace(store, day, &next, version).await? {
-                continue;
+            if next != ledger {
+                self.portion().may_land(next.clone(), to);
+                if !replace(store, day, &next, version).await? {
+                    self.portion().unsure.pop();
+                    continue;
+                }
             }
-            *self.portion() = Portion { day: Some(day), mark: to, ledger: next, refused: None };
+            *self.portion() = Portion { day: Some(day), mark: to, ledger: next, refused: None, unsure: Vec::new() };
             let reached = if used.is_below(month) { Period::Day } else { Period::Month };
             return Ok((!used.is_below(to)).then_some(reached));
         }
