@@ -1,73 +1,84 @@
 // Everything that talks to the network. Failures come back as plain values,
 // because each kind needs its own message on the page.
+//
+// The free plan stops the server after 15 minutes without a request. The page
+// calls it only when a visitor is there to see the answer, and never just to
+// keep it running.
 
 import { isSearchReply } from "./reply.js";
 
-/** Short, so a sleeping server is announced quickly. Later pings wait longer. */
-const FIRST_PING_TIMEOUT_MS = 2_500;
-const HEALTH_TIMEOUT_MS = 8_000;
-const HEALTH_PAUSE_MS = 2_000;
+/** A server that is up answers well within this, so after it the visitor is told. */
+const ANNOUNCE_AFTER_MS = 1_000;
+/** Long, because the host may hold a request until the server is up. */
+const HEALTH_TIMEOUT_MS = 30_000;
+const FIRST_PAUSE_MS = 3_000;
+const LONGEST_PAUSE_MS = 10_000;
 const GIVE_UP_AFTER_MS = 180_000;
 const SEARCH_TIMEOUT_MS = 60_000;
-/** Render answers with these while a sleeping server starts. */
+/** A little less than the 15 minutes after which it is stopped. */
+const AWAKE_FOR_MS = 14 * 60_000;
+/** What the host answers while the server isn't running. */
 const STARTING_STATUSES = new Set([502, 503, 504]);
 
 export class Server {
-  constructor(base, namespace, { fetch = globalThis.fetch.bind(globalThis), now = () => performance.now(), sleep = wait } = {}) {
+  constructor(base, namespace, {
+    fetch = globalThis.fetch.bind(globalThis), now = () => performance.now(), date = Date.now, sleep = wait, visible = async () => {},
+  } = {}) {
     this.root = base.replace(/\/+$/, "");
-    this.ns = `${this.root}/v1/ns/${encodeURIComponent(namespace)}`;
-    this.fetch = fetch;
-    this.now = now;
-    this.sleep = sleep;
+    this.searchUrl = `${this.root}/v1/ns/${encodeURIComponent(namespace)}/search`;
+    Object.assign(this, { fetch, now, date, sleep, visible });
+    this.answeredAt = -Infinity;
+  }
+
+  /** False if a search would probably have to wait for the server to start. */
+  isLikelyAwake() {
+    return this.date() - this.answeredAt < AWAKE_FOR_MS;
   }
 
   /**
    * Resolves to true once the server answers, or false after three minutes.
-   * `onWaiting` runs once, if the first ping isn't answered in time.
+   * `onWaiting` runs once, if the server isn't up right away.
    */
   async waitUntilAwake(onWaiting = () => {}) {
-    const started = this.now();
-    if (await this.isAwake(FIRST_PING_TIMEOUT_MS)) return true;
+    await this.visible();
+    let started = this.now();
+    const first = this.isAwake();
+    if (await Promise.race([first, this.sleep(ANNOUNCE_AFTER_MS)])) return true;
     onWaiting(started);
-    while (this.now() - started < GIVE_UP_AFTER_MS) {
-      await this.sleep(HEALTH_PAUSE_MS);
-      if (await this.isAwake(HEALTH_TIMEOUT_MS)) return true;
+    if (await first) return true;
+    for (let pause = FIRST_PAUSE_MS; this.now() - started < GIVE_UP_AFTER_MS; pause = Math.min(pause * 1.5, LONGEST_PAUSE_MS)) {
+      await this.sleep(pause);
+      const hiddenSince = this.now();
+      await this.visible();
+      started += this.now() - hiddenSince;
+      if (await this.isAwake()) return true;
     }
     return false;
   }
 
-  async isAwake(timeout) {
+  async isAwake() {
     try {
-      const response = await this.fetch(`${this.root}/healthz`, { signal: AbortSignal.timeout(timeout) });
-      return response.ok && (await response.json()).status === "ok";
+      const response = await this.fetch(`${this.root}/healthz`, { signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) });
+      const up = response.ok && (await response.json()).status === "ok";
+      if (up) this.answeredAt = this.date();
+      return up;
     } catch {
       // Refused, timed out or not JSON: not awake yet, whichever it was.
       return false;
     }
   }
 
-  /** The number of papers, or null. The page works without it. */
-  async paperCount() {
-    try {
-      const response = await this.fetch(`${this.ns}/stats`, { signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) });
-      const { documents } = await response.json();
-      return response.ok && Number.isInteger(documents) && documents > 0 ? documents : null;
-    } catch {
-      return null;
-    }
-  }
-
   /**
    * Resolves to { ok: true, reply, clientMs } or { ok: false, problem, ... },
-   * where problem is one of: cancelled, timeout, unreachable, rate_limited,
-   * rejected, failed, malformed.
+   * where problem is one of: cancelled, timeout, unreachable, busy, rate_limited,
+   * budget_used_up, not_found, rejected, failed, malformed.
    */
   async search(body, signal) {
     const started = this.now();
     let response;
     let text;
     try {
-      response = await this.fetch(`${this.ns}/search`, {
+      response = await this.fetch(this.searchUrl, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
@@ -76,19 +87,32 @@ export class Server {
       text = await response.text();
     } catch (error) {
       if (signal.aborted) return { ok: false, problem: "cancelled" };
-      return { ok: false, problem: error.name === "TimeoutError" ? "timeout" : "unreachable" };
+      return this.unanswered(error.name === "TimeoutError" ? "timeout" : "unreachable");
     }
     const clientMs = this.now() - started;
-    if (STARTING_STATUSES.has(response.status)) return { ok: false, problem: "unreachable" };
-    if (response.status === 429) return { ok: false, problem: "rate_limited", seconds: retryAfter(response) };
     const json = parse(text);
-    if (response.status >= 400 && response.status < 500) {
-      const message = json?.error?.message;
-      return { ok: false, problem: "rejected", message: typeof message === "string" ? message : null };
-    }
-    if (!response.ok) return { ok: false, problem: "failed" };
-    if (!isSearchReply(json)) return { ok: false, problem: "malformed" };
-    return { ok: true, reply: json, clientMs };
+    // Only the server itself answers with an error code.
+    if (STARTING_STATUSES.has(response.status) && !json?.error?.code) return this.unanswered("unreachable");
+    this.answeredAt = this.date();
+    if (!response.ok) return { ok: false, ...problem(response, json?.error) };
+    return isSearchReply(json) ? { ok: true, reply: json, clientMs } : { ok: false, problem: "malformed" };
+  }
+
+  unanswered(problem) {
+    this.answeredAt = -Infinity;
+    return { ok: false, problem };
+  }
+}
+
+function problem(response, error) {
+  switch (response.status) {
+    case 429: return { problem: error?.code === "budget_used_up" ? "budget_used_up" : "rate_limited", seconds: retryAfter(response) };
+    case 404: return { problem: "not_found" };
+    case 503: return { problem: "busy" };
+    case 504: return { problem: "timeout" };
+    default:
+      if (response.status >= 500) return { problem: "failed" };
+      return { problem: "rejected", message: typeof error?.message === "string" ? error.message : null };
   }
 }
 

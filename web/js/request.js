@@ -2,7 +2,8 @@
 // same state: { query, mode, from, to, category }.
 
 export const MODES = ["hybrid", "vector", "text"];
-export const FIRST_YEAR = 1986;
+/** Of the oldest paper. */
+export const FIRST_YEAR = 1990;
 export const RESULT_COUNT = 10;
 const MAX_QUERY_LENGTH = 500;
 

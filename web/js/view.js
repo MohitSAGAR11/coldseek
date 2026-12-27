@@ -2,17 +2,18 @@
 
 import { byId, el } from "./dom.js";
 import { formatBytes, formatCount, formatDuration, formatMonth, plural, tickLabels } from "./format.js";
+import { readable } from "./latex.js";
 import { paperUrl } from "./reply.js";
 import { waterfall } from "./waterfall.js";
 
-/** Names for what the engine reads. Unknown stages are shown as they come. */
+/** Plain names for what the engine reads. Unknown stages are shown as they come. */
 const STAGES = {
-  freshness: "Freshness check",
+  freshness: "Check for updates",
   open: "Open the index",
-  codes: "Vector codes",
-  postings: "Keyword postings",
-  rerank: "Rerank vectors",
-  docs: "Documents",
+  codes: "Compressed vectors",
+  postings: "Keyword lists",
+  rerank: "Precise vectors",
+  docs: "Titles and abstracts",
 };
 
 export function drawHits(hits, mode) {
@@ -28,9 +29,9 @@ function paper(hit, mode) {
     if (hit.text_rank) details.push(`keyword rank ${hit.text_rank}`);
   }
   return el("article", {},
-    el("h3", {}, el("a", { href: paperUrl(hit.id) }, hit.title)),
+    el("h3", {}, el("a", { href: paperUrl(hit.id) }, readable(hit.title))),
     el("p", { class: "details" }, ...details.map((d) => el("span", {}, d))),
-    el("p", { class: "abstract" }, hit.text));
+    el("p", { class: "abstract" }, readable(hit.text)));
 }
 
 /** One sentence that says what was found and what it cost. */
@@ -40,16 +41,21 @@ export function summarize(reply, query, filtered) {
     const hint = filtered ? "Try a wider year range or all categories." : "Try other words, or match by vector.";
     return `No paper matches “${query}”. ${hint}`;
   }
-  const cost = trace.round_trips === 0
-    ? "with nothing read from object storage"
+  const cost = isAllCached(trace)
+    ? "all from the server's cache"
     : `with ${plural(trace.round_trips, "round trip")} to object storage and ${formatBytes(trace.bytes_fetched)} read`;
   return `${plural(hits.length, "paper")} for “${query}” in ${formatDuration(trace.total_us)}, ${cost}.`;
+}
+
+/** The check for changes goes to storage on every search, so it doesn't count. */
+function isAllCached(trace) {
+  return trace.reads.every((r) => r.requests === 0 || r.stage === "freshness");
 }
 
 /** `runs` holds the latest cached and cold run of the same search, if any. */
 export function drawTrace(run, runs) {
   const { trace, embed_us: embedding } = run.reply;
-  byId("trace-title").textContent = run.fresh ? "Storage reads, cold run" : "Storage reads";
+  byId("trace-title").textContent = run.fresh ? "What this search read without the cache" : "What this search read";
   const requests = trace.reads.reduce((sum, r) => sum + r.requests, 0);
   const cached = trace.reads.reduce((sum, r) => sum + r.cache_hits, 0);
   const facts = [
@@ -65,7 +71,7 @@ export function drawTrace(run, runs) {
     el("dl", { class: "facts" }, ...facts.map(([name, value]) => el("div", {}, el("dt", {}, name), el("dd", {}, value)))),
     trace.reads.length ? chart(trace) : el("p", { class: "empty" }, "This search needed no reads."),
     el("p", { class: "help" }, `Compared ${plural(trace.vectors_scanned, "vector")}${waiting}. Turning the query into a vector took ${formatDuration(embedding)} on top.`),
-    ...(runs.cached && runs.cold ? [comparison(runs)] : []),
+    ...(runs.cached && runs.cold ? comparison(runs) : []),
   );
 }
 
@@ -82,13 +88,18 @@ function chart(trace) {
     el("table", {},
       el("caption", { class: "visually-hidden" }, "Reads made by this search, grouped by round trip"),
       head,
-      ...groups.map((group) => el("tbody", {}, groupHead(group), ...group.rows.map((row) => readRow(row, lines()))))));
+      ...groups.map((group) => el("tbody", {}, groupHead(group, trace, groups), ...group.rows.map((row) => readRow(row, lines()))))));
 }
 
-function groupHead({ trip, rows }) {
-  const name = trip === null ? "No round trip, all from the cache" : `Round trip ${trip}`;
-  const together = rows.length > 1 ? ` (${rows.length} reads at once)` : "";
-  return el("tr", {}, el("th", { scope: "rowgroup", colspan: "3", class: "trip" }, name + together));
+function groupHead({ kind, trip, rows }, trace, groups) {
+  let name = "From the server's cache";
+  if (kind === "trip") name = `Round trip ${trip}${rows.length > 1 ? `, ${rows.length} reads at once` : ""}`;
+  if (kind === "check") {
+    // The check is a chain of its own. Its length is only known when nothing else was slower.
+    const alone = !groups.some((g) => g.kind === "trip") && trace.round_trips > 0;
+    name = `Alongside the search${alone ? `, ${plural(trace.round_trips, "round trip")}` : ""}`;
+  }
+  return el("tr", {}, el("th", { scope: "rowgroup", colspan: "3", class: "trip" }, name));
 }
 
 function readRow(row, lines) {
@@ -100,7 +111,7 @@ function readRow(row, lines) {
     el("td", { class: "bar" }, el("div", { class: "plot" }, ...lines,
       el("i", { class: row.source, style: { left: `${row.left}%`, width: `${row.width}%` } }),
       el("span", { style: { left: `${row.left + row.width}%` } }, formatDuration(row.took)))),
-    el("td", { class: "size" }, formatBytes(row.bytes), ...parts.map((part) => el("small", {}, part))));
+    el("td", { class: "size" }, row.bytes > 0 ? formatBytes(row.bytes) : null, ...parts.map((part) => el("small", {}, part))));
 }
 
 function comparison({ cached, cold }) {
@@ -109,8 +120,10 @@ function comparison({ cached, cold }) {
     el("td", {}, formatDuration(trace.total_us)),
     el("td", {}, formatCount(trace.round_trips)),
     el("td", {}, formatBytes(trace.bytes_fetched)));
-  return el("table", { class: "comparison" },
-    el("caption", {}, "This search with and without the cache"),
+  const table = el("table", { class: "comparison" },
+    el("caption", {}, "The same search with and without the cache"),
     el("thead", {}, el("tr", {}, ...["Run", "Search time", "Round trips", "Bytes read"].map((h) => el("th", { scope: "col" }, h)))),
-    el("tbody", {}, row("Cache allowed", cached), row("Cold", cold)));
+    el("tbody", {}, row("With the cache", cached), row("Without it", cold)));
+  if (isAllCached(cached.reply.trace)) return [table];
+  return [table, el("p", { class: "help" }, "The cache didn't have everything yet. Search again to see the difference.")];
 }

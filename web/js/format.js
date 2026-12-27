@@ -34,6 +34,12 @@ export function plural(n, one, many = `${one}s`) {
   return `${formatCount(n)} ${n === 1 ? one : many}`;
 }
 
+/** How long until a visitor should try again. Null when the server didn't say. */
+export function formatWait(seconds) {
+  if (seconds === null) return "a moment";
+  return seconds <= 90 ? plural(seconds, "second") : `about ${Math.ceil(seconds / 60)} minutes`;
+}
+
 const MONTHS = [
   "January", "February", "March", "April", "May", "June",
   "July", "August", "September", "October", "November", "December",

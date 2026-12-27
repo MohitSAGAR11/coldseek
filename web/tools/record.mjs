@@ -23,10 +23,17 @@ if (!(await server.waitUntilAwake(() => console.error("waiting for the server to
 
 const state = { query, mode: "hybrid", from: null, to: null, category: null };
 const { fresh: _, ...request } = buildBody(state, false);
-const runs = [];
-for (const fresh of [true, false]) {
+async function run(fresh) {
   const result = await server.search(buildBody(state, fresh), new AbortController().signal);
   if (!result.ok) throw new Error(`search failed: ${JSON.stringify(result)}`);
+  return result;
+}
+
+// Fills the cache, which a run that skips it doesn't do.
+await run(false);
+const runs = [];
+for (const fresh of [true, false]) {
+  const result = await run(fresh);
   if (result.reply.hits.length === 0) throw new Error("this query finds nothing, pick another one");
   runs.push({ fresh, client_ms: Math.round(result.clientMs), response: result.reply });
 }
