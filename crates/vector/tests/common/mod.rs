@@ -1,8 +1,11 @@
 //! Synthetic data and helpers shared by the integration tests.
 #![allow(dead_code)] // Each test binary uses a different subset.
 
-use std::sync::Once;
+use std::ops::Range;
+use std::sync::{Mutex, Once};
 
+use async_trait::async_trait;
+use bytes::Bytes;
 use coldseek_core::{BlobReader, FileRef, MemBlobs, ScoredRow};
 use coldseek_vector::{BuildParams, BuiltVectors, Matrix, SearchParams, VectorHits, VectorIndex, build, exact};
 use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -143,4 +146,47 @@ pub async fn reopen(bytes: Vec<u8>, reference: &FileRef) -> (MemBlobs, coldseek_
     blobs.insert(KEY, bytes.into());
     let index = VectorIndex::open(&blobs as &dyn BlobReader, reference).await;
     (blobs, index)
+}
+
+/// Remembers which ranges each query asked for.
+pub struct Recorder<'a> {
+    blobs: &'a MemBlobs,
+    seen: Mutex<Vec<Vec<Range<u64>>>>,
+}
+
+impl<'a> Recorder<'a> {
+    pub fn new(blobs: &'a MemBlobs) -> Self {
+        Self { blobs, seen: Mutex::default() }
+    }
+
+    pub fn queries(&self) -> Vec<Vec<Range<u64>>> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl BlobReader for Recorder<'_> {
+    async fn read_ranges(&self, key: &str, ranges: &[Range<u64>]) -> coldseek_core::Result<Vec<Bytes>> {
+        self.seen.lock().unwrap().push(ranges.to_vec());
+        self.blobs.read_ranges(key, ranges).await
+    }
+}
+
+/// `(requests, KB)` per query if ranges at most `gap` bytes apart were fetched together.
+pub fn merged(queries: &[Vec<Range<u64>>], gap: u64) -> (f64, f64) {
+    let (mut requests, mut bytes) = (0u64, 0u64);
+    for ranges in queries {
+        let mut sorted = ranges.clone();
+        sorted.sort_by_key(|r| r.start);
+        let mut end = None;
+        for r in sorted {
+            match end.filter(|e| r.start <= e + gap) {
+                Some(e) => bytes += r.end - e,
+                None => (requests, bytes) = (requests + 1, bytes + r.end - r.start),
+            }
+            end = Some(r.end);
+        }
+    }
+    let n = queries.len() as f64;
+    (requests as f64 / n, bytes as f64 / 1024.0 / n)
 }

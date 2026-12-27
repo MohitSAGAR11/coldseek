@@ -1,11 +1,13 @@
-//! 1-bit RaBitQ codes and their distance estimator (Gao and Long, SIGMOD 2024).
+//! RaBitQ codes and their distance estimator (Gao and Long, SIGMOD 2024), with the
+//! extension to several bits per dimension (Gao et al., SIGMOD 2025).
 //!
-//! For a stored vector `x` in a cluster with centroid `c`, let `r = |x - c|` and
-//! let `o = (x - c) / r`. The code holds the signs of the rotated `o`. Read back,
-//! the signs are a unit vector `u` near `o`, and for a query `q` (section 3.2)
+//! For a stored vector `x` in a cluster with centroid `c`, let `o = x - c`, rotated.
+//! The code holds a vector `u` near the direction of `o` whose entries are odd
+//! numbers from `-(2^CODE_BITS - 1)` to `2^CODE_BITS - 1`. With one bit those are
+//! just the signs. For a query `q` (section 3.2)
 //!
 //! ```text
-//! <o, q - c>  is estimated without bias by  <u, q - c> / <u, o>
+//! <o, q - c>  is estimated without bias by  <u, q - c> * |o|^2 / <u, o>
 //! ```
 //!
 //! Expanding `<x, q>` around `c` (footnote 8) moves everything that involves the
@@ -13,10 +15,14 @@
 //!
 //! ```text
 //! <x, q> ~ <c, q> + add + rescale * <u, q>
-//! add = <x - c, c> - rescale * <u, c>       rescale = r / <u, o>
+//! add = <x - c, c> - rescale * <u, c>       rescale = |o|^2 / <u, o>
 //! ```
 //!
 //! So the query is rotated and quantized once, not once per probed cluster.
+//!
+//! An odd number of up to CODE_BITS bits is a weighted sum of signs, `sum of 2^b *
+//! s_b`. A code is therefore stored as CODE_BITS one-bit codes, highest first, and
+//! read with the same XOR and popcount.
 //!
 //! Two deliberate differences from the paper. The query is rounded to the nearest
 //! step instead of at random, so a search always returns the same result. And its
@@ -26,10 +32,21 @@
 use crate::rotation::Rotation;
 use crate::simd::{dot_f32, weighted_hamming};
 
+/// Bits per dimension of a stored code.
+///
+/// Sharper estimates leave fewer rows to rerank, and those are scattered reads. On
+/// 100k papers with 32 clusters probed, reranking 200 rows by 1-bit codes, 40 by
+/// 2-bit codes or 20 by 3-bit codes all gave a recall@10 of 0.96. That took 37, 22
+/// and 20 requests for 1.6, 1.0 and 1.1 MB. The third bit would also add half again
+/// to the codes, which compete for the block cache.
+pub const CODE_BITS: usize = 2;
+/// Step sizes tried for each row when CODE_BITS is above 1.
+const STEP_TRIES: usize = 16;
+
 /// Bits per dimension of the quantized query. The paper finds 4 enough for a query
 /// relative to its centroid, but this quantizes the whole, longer query. At 256
-/// dimensions the error bound below then holds for 93.2% of estimates with 4 bits
-/// and 94.2% with 5, where theory promises 94.3%.
+/// dimensions the error bound below then holds for 91.2% of estimates with 4 bits
+/// and 93.5% with 5, where theory promises 94.3%.
 const QUERY_BITS: usize = 5;
 const TOP_LEVEL: f32 = ((1 << QUERY_BITS) - 1) as f32;
 
@@ -56,35 +73,75 @@ impl<'a> Encoder<'a> {
         Self { rotation, centroid, rotated_centroid: rotation.apply(centroid) }
     }
 
-    /// Appends the code of `x`: one bit per rotated dimension, set when negative.
-    /// Also returns the rotated residual the code was made from.
+    /// Appends the code of `x`. Also returns the rotated residual it was made from.
     pub fn encode(&self, x: &[f32], codes: &mut Vec<u8>) -> (Factors, Vec<f32>) {
         let residual: Vec<f32> = x.iter().zip(self.centroid).map(|(x, c)| x - c).collect();
         let rotated = self.rotation.apply(&residual);
-        let factors = self.factors(&residual, &rotated);
-        let (eights, _) = rotated.as_chunks::<8>();
-        codes.extend(eights.iter().map(|c| c.iter().enumerate().fold(0, |b, (i, v)| b | (u8::from(*v < 0.0) << i))));
-        (factors, rotated)
+        let levels = quantize(&rotated);
+        for bit in (0..CODE_BITS).rev() {
+            // Set bits stand for -1.
+            let (eights, _) = levels.as_chunks::<8>();
+            codes.extend(eights.iter().map(|c| c.iter().enumerate().fold(0, |b, (i, l)| b | ((!l >> bit & 1) << i))));
+        }
+        (self.factors(&residual, &rotated, &levels), rotated)
     }
 
-    fn factors(&self, residual: &[f32], rotated: &[f32]) -> Factors {
-        let norm = dot_f32(residual, residual).sqrt();
-        let dims = rotated.len() as f32;
-        // <u, o>, with u = signs / sqrt(dims).
-        let alignment = rotated.iter().map(|v| v.abs()).sum::<f32>() / (dims.sqrt() * norm);
-        if !alignment.is_normal() {
+    fn factors(&self, residual: &[f32], rotated: &[f32], levels: &[u8]) -> Factors {
+        let code: Vec<f32> = levels.iter().map(|l| odd(*l)).collect();
+        let squared = dot_f32(residual, residual);
+        let overlap = dot_f32(&code, rotated);
+        if !(squared.is_normal() && overlap.is_normal()) {
             // The row is its centroid, so <c, q> is already the exact answer.
             return Factors::default();
         }
-        let sign_sum: f32 =
-            rotated.iter().zip(&self.rotated_centroid).map(|(v, c)| if *v < 0.0 { -c } else { *c }).sum();
-        let rescale = norm / alignment;
+        // Cosine of the angle between the code and the residual.
+        let alignment = overlap / (squared * dot_f32(&code, &code)).sqrt();
+        let spread = (1.0 - alignment * alignment).max(0.0).sqrt() / (rotated.len() as f32 - 1.0).sqrt();
+        let rescale = squared / overlap;
         Factors {
-            add: dot_f32(residual, self.centroid) - rescale * sign_sum / dims.sqrt(),
+            add: dot_f32(residual, self.centroid) - rescale * dot_f32(&code, &self.rotated_centroid),
             rescale,
-            error: CONFIDENCE * rescale * (1.0 - alignment * alignment).max(0.0).sqrt() / (dims - 1.0).sqrt(),
+            error: CONFIDENCE * squared.sqrt() / alignment * spread,
         }
     }
+}
+
+/// The odd number a level stands for.
+fn odd(level: u8) -> f32 {
+    f32::from(2 * i16::from(level) - ((1 << CODE_BITS) - 1))
+}
+
+/// Picks the level of every dimension: 0 for the most negative odd number, and
+/// `2^CODE_BITS - 1` for the largest. Of a few step sizes, takes the one whose code
+/// points closest to `v`.
+fn quantize(v: &[f32]) -> Vec<u8> {
+    const HALF: i32 = 1 << (CODE_BITS - 1);
+    // How many whole steps of two units a value is away from zero.
+    let magnitude = |x: f32, unit: f32| ((x.abs() / (2.0 * unit)) as i32).min(HALF - 1);
+    let largest = v.iter().fold(0.0f32, |m, x| m.max(x.abs())).max(f32::MIN_POSITIVE);
+    let coarsest = largest / (2 * HALF - 1) as f32;
+    // Beyond a fifth of the coarsest step nearly every value would be at the top level.
+    let units = (0..STEP_TRIES).map(|i| coarsest * (1.0 - 0.8 * i as f32 / STEP_TRIES as f32));
+    let alignment = |unit: f32| {
+        let (mut overlap, mut squared) = (0.0f32, 0.0f32);
+        for x in v {
+            let odd = (2 * magnitude(*x, unit) + 1) as f32;
+            overlap += odd * x.abs();
+            squared += odd * odd;
+        }
+        overlap / squared.sqrt()
+    };
+    let unit = if CODE_BITS == 1 {
+        coarsest
+    } else {
+        units.map(|u| (u, alignment(u))).max_by(|a, b| a.1.total_cmp(&b.1)).map_or(coarsest, |best| best.0)
+    };
+    v.iter()
+        .map(|x| {
+            let m = magnitude(*x, unit);
+            (if *x < 0.0 { HALF - 1 - m } else { HALF + m }) as u8
+        })
+        .collect()
 }
 
 /// A rotated query, quantized and cut into bit planes.
@@ -108,14 +165,17 @@ impl QueryCode {
             planes
                 .extend(eights.iter().map(|c| c.iter().enumerate().fold(0u8, |b, (i, l)| b | ((!l >> bit & 1) << i))));
         }
-        let dims = rotated.len() as f32;
-        Self { planes, base: unit * TOP_LEVEL * dims.sqrt(), step: 2.0 * unit / dims.sqrt() }
+        // The sum over every sign and every plane when nothing differs, and what each
+        // unit of weighted distance takes off it.
+        let signs = ((1 << CODE_BITS) - 1) as f32;
+        Self { planes, base: signs * unit * TOP_LEVEL * rotated.len() as f32, step: 2.0 * unit }
     }
 
-    /// `<u, q>` for the unit vector `u` that each code stands for.
+    /// `<u, q>` for the vector `u` that each code stands for.
     pub fn project(&self, codes: &[u8]) -> Vec<f32> {
-        let code_len = self.planes.len() / QUERY_BITS;
-        weighted_hamming(codes, code_len, &self.planes).iter().map(|d| self.base - self.step * *d as f32).collect()
+        let distances = weighted_hamming(codes, self.planes.len() / QUERY_BITS, &self.planes);
+        let (codes, _) = distances.as_chunks::<CODE_BITS>();
+        codes.iter().map(|c| self.base - self.step * c.iter().fold(0, |sum, d| 2 * sum + d) as f32).collect()
     }
 }
 
@@ -203,23 +263,47 @@ mod tests {
         let (x, q) = (unit(100, &mut rng), unit(100, &mut rng));
         let mut code = Vec::new();
         let (factors, _) = Encoder::new(&rotation, &x).encode(&x, &mut code);
-        assert_eq!(code.len(), 128 / 8);
+        assert_eq!(code.len(), 128 / 8 * CODE_BITS);
         let projection = QueryCode::new(&rotation.apply(&q)).project(&code)[0];
         assert_eq!(factors.estimate(dot_f32(&x, &q), projection), dot_f32(&x, &q));
     }
 
+    /// Reads a code back, one bit at a time.
+    fn decode(code: &[u8]) -> Vec<f32> {
+        let plane = code.len() / CODE_BITS;
+        let sign = |b: usize, i: usize| if code[b * plane + i / 8] >> (i % 8) & 1 == 1 { -1.0 } else { 1.0 };
+        (0..plane * 8).map(|i| (0..CODE_BITS).fold(0.0, |sum, b| 2.0 * sum + sign(b, i))).collect()
+    }
+
     #[test]
-    fn projection_matches_the_dot_product_with_the_signs() {
+    fn projection_matches_the_dot_product_with_the_code() {
         let mut rng = StdRng::seed_from_u64(2);
         let q = unit(256, &mut rng);
-        let code: Vec<u8> = (0..32).map(|_| rng.random()).collect();
-        let truth: f32 = q.iter().enumerate().map(|(i, v)| if code[i / 8] >> (i % 8) & 1 == 1 { -v } else { *v }).sum();
-        let found = QueryCode::new(&q).project(&code)[0];
-        assert!((found - truth / 16.0).abs() < 0.01, "{found} against {}", truth / 16.0);
+        let codes: Vec<u8> = (0..3 * 32 * CODE_BITS).map(|_| rng.random()).collect();
+        let found = QueryCode::new(&q).project(&codes);
+        assert_eq!(found.len(), 3);
+        for (code, found) in codes.as_chunks::<{ 32 * CODE_BITS }>().0.iter().zip(found) {
+            let truth = dot_f32(&decode(code), &q);
+            assert!((found - truth).abs() < 0.3, "{found} against {truth}");
+        }
+    }
+
+    #[test]
+    fn codes_point_the_same_way_as_the_vector() {
+        let mut rng = StdRng::seed_from_u64(4);
+        let (x, zero) = (unit(256, &mut rng), vec![0.0; 256]);
+        let rotation = Rotation::random(256, &mut rng);
+        let mut code = Vec::new();
+        let (_, rotated) = Encoder::new(&rotation, &zero).encode(&x, &mut code);
+        let code = decode(&code);
+        let cosine = dot_f32(&code, &rotated) / dot_f32(&code, &code).sqrt();
+        // For normally distributed values, signs alone reach 0.80 and two bits 0.94.
+        let expected = if CODE_BITS == 1 { 0.78 } else { 0.92 };
+        assert!(cosine > expected, "{cosine}");
     }
 
     #[test]
     fn a_zero_query_projects_to_nearly_nothing() {
-        assert!(QueryCode::new(&[0.0; 64]).project(&[0xa5; 8])[0].abs() < 1e-30);
+        assert!(QueryCode::new(&[0.0; 64]).project(&[0xa5; 8 * CODE_BITS])[0].abs() < 1e-30);
     }
 }

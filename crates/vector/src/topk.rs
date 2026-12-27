@@ -56,6 +56,11 @@ impl TopK {
         self.heap.peek().map(|w| w.0.score)
     }
 
+    /// False when `push` would certainly ignore the score.
+    pub fn wants(&self, score: f32) -> bool {
+        self.floor().is_none_or(|floor| score >= floor)
+    }
+
     pub fn into_sorted(self) -> Vec<ScoredRow> {
         self.heap.into_sorted_vec().into_iter().map(|w| w.0).collect()
     }

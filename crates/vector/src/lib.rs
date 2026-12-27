@@ -1,10 +1,15 @@
-//! IVF index with 1-bit RaBitQ codes and int8 reranking. Vectors are unit length.
+//! IVF index with 2-bit RaBitQ codes and int8 reranking. Vectors are unit length.
 //!
-//! Building groups similar rows into clusters and stores each row twice: as a
-//! 1-bit code, cheap to read and scan, and as int8 values, accurate enough to
-//! rank by. A search reads the codes of a few clusters, then the int8 values of
-//! the rows that look best: two round trips, whatever the size of the index.
+//! Building groups similar rows into clusters. Each row is stored as a 2-bit code,
+//! cheap to read and scan, in the two clusters where a query is most likely to look
+//! for it, and once as int8 values, accurate enough to rank by. A search reads the
+//! codes of a few clusters, then the int8 values of the rows that look best: two
+//! round trips, whatever the size of the index.
+//!
+//! Similar clusters are neighbours in the file, and so are similar rows within a
+//! cluster, so that a storage request can cover several at once.
 
+mod arrange;
 mod builder;
 mod index;
 mod kmeans;
@@ -12,6 +17,7 @@ mod layout;
 mod rabitq;
 mod rotation;
 mod simd;
+mod spill;
 mod topk;
 
 use coldseek_core::{BuiltFile, ScoredRow};
@@ -65,8 +71,8 @@ pub struct SearchParams {
     /// Clusters to read, not counting those a filter rules out. 0 counts as 1.
     /// Filters call for more: see the table printed by tests/recall.rs.
     pub probes: usize,
-    /// Most candidates kept from the code scan for int8 reranking, as a multiple of
-    /// k. 0 counts as 1. Rows that very likely miss the top k are dropped anyway.
+    /// Most rows to rerank with int8 values, but always at least 2 * k. Rows that very
+    /// likely miss the top k are left out.
     pub rerank: usize,
 }
 
@@ -74,7 +80,7 @@ pub struct SearchParams {
 pub struct VectorHits {
     /// Fewer than k when the probed clusters hold fewer permitted rows.
     pub hits: Vec<ScoredRow>,
-    /// Codes scored.
+    /// Codes scored. Rows with both codes in the probed clusters count twice.
     pub scanned: u64,
 }
 

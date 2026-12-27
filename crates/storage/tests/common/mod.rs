@@ -3,16 +3,19 @@
 #![allow(dead_code)]
 
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use coldseek_core::{Attrs, Document, Manifest, WalOp, keys::Namespace, wal::WalEntry};
 use coldseek_storage::{ManifestStore, WalConfig, WalReader, WalWriter};
-use futures::{FutureExt, stream::BoxStream};
+use futures::{FutureExt, StreamExt, stream::BoxStream};
 use object_store::{
-    CopyOptions, Error, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, memory::InMemory, path::Path,
+    CopyOptions, Error, GetOptions, GetRange, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, memory::InMemory,
+    path::Path,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,9 +40,54 @@ pub enum Act {
 
 type Script = Box<dyn FnMut(Op, &str, &InMemory) -> Act + Send>;
 
+/// Bytes of GET responses in memory, each counted from the start of its request, as
+/// a body takes up room while it arrives.
+#[derive(Default)]
+pub struct Held {
+    now: AtomicUsize,
+    most: AtomicUsize,
+}
+
+impl Held {
+    pub fn now(&self) -> usize {
+        self.now.load(SeqCst)
+    }
+    pub fn most(&self) -> usize {
+        self.most.load(SeqCst)
+    }
+}
+
+/// A response that knows when it is dropped.
+struct Response {
+    data: Bytes,
+    size: usize,
+    held: Arc<Held>,
+}
+
+impl Response {
+    fn expected(size: usize, held: &Arc<Held>) -> Self {
+        let now = held.now.fetch_add(size, SeqCst) + size;
+        held.most.fetch_max(now, SeqCst);
+        Self { data: Bytes::new(), size, held: held.clone() }
+    }
+}
+
+impl AsRef<[u8]> for Response {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for Response {
+    fn drop(&mut self) {
+        self.held.now.fetch_sub(self.size, SeqCst);
+    }
+}
+
 /// The script sees each call before it runs and may change the store itself.
 pub struct ScriptStore {
     pub inner: Arc<InMemory>,
+    pub held: Arc<Held>,
     script: Mutex<Script>,
     log: Mutex<Vec<(Op, String)>>,
 }
@@ -48,6 +96,7 @@ impl ScriptStore {
     pub fn new(script: impl FnMut(Op, &str, &InMemory) -> Act + Send + 'static) -> Arc<Self> {
         Arc::new(Self {
             inner: Arc::new(InMemory::new()),
+            held: Arc::default(),
             script: Mutex::new(Box::new(script)),
             log: Mutex::new(vec![]),
         })
@@ -107,14 +156,29 @@ impl ObjectStore for ScriptStore {
         }
     }
     async fn get_opts(&self, at: &Path, options: GetOptions) -> Result<GetResult> {
-        match self.act(if options.head { Op::Head } else { Op::Get }, at) {
-            Act::Pass => self.inner.get_opts(at, options).await,
-            Act::Late(delay) => {
-                tokio::time::sleep(delay).await;
-                self.inner.get_opts(at, options).await
-            }
-            _ => Err(lost()),
+        let (head, range) = (options.head, options.range.clone());
+        let act = self.act(if head { Op::Head } else { Op::Get }, at);
+        let size = if let Some(GetRange::Bounded(r)) = range { (r.end - r.start) as usize } else { 0 };
+        let mut response = Response::expected(size, &self.held);
+        match act {
+            Act::Pass => {}
+            Act::Late(delay) => tokio::time::sleep(delay).await,
+            _ => return Err(lost()),
         }
+        let result = self.inner.get_opts(at, options).await?;
+        if head {
+            return Ok(result);
+        }
+        let (meta, range, attributes) = (result.meta.clone(), result.range.clone(), result.attributes.clone());
+        response.data = result.bytes().await?;
+        let body = futures::stream::iter([Ok(Bytes::from_owner(response))]).boxed();
+        Ok(GetResult {
+            payload: GetResultPayload::Stream(body),
+            meta,
+            range,
+            attributes,
+            extensions: Default::default(),
+        })
     }
     async fn put_multipart_opts(&self, at: &Path, o: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(at, o).await
