@@ -17,6 +17,7 @@ pub mod serve;
 pub mod startup;
 pub mod state;
 pub mod telemetry;
+pub mod traffic;
 pub mod writes;
 
 pub use config::{Config, Limits};

@@ -15,7 +15,11 @@ use prometheus_client::{
     registry::{Registry, Unit},
 };
 
-use crate::{error::ApiError, state::AppState};
+use crate::{
+    budget::{Period, Usage},
+    error::ApiError,
+    state::AppState,
+};
 
 const CONTENT_TYPE: &str = "application/openmetrics-text; version=1.0.0; charset=utf-8";
 /// Seconds. A warm query takes milliseconds, a cold one several round trips.
@@ -39,6 +43,12 @@ struct LimitLabels {
     limit: &'static str,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
+struct BudgetLabels {
+    period: &'static str,
+    unit: &'static str,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum SearchOutcome {
     Answered,
@@ -54,7 +64,8 @@ pub struct Metrics {
     storage_requests: Counter,
     storage_bytes: Counter,
     storage_reads: Counter,
-    budget: Gauge,
+    budget: Family<BudgetLabels, Gauge>,
+    bytes_sent: Gauge<u64, AtomicU64>,
     resident: Gauge<u64, AtomicU64>,
 }
 
@@ -73,7 +84,8 @@ impl Metrics {
             storage_requests: Counter::default(),
             storage_bytes: Counter::default(),
             storage_reads: Counter::default(),
-            budget: Gauge::default(),
+            budget: Family::default(),
+            bytes_sent: Gauge::default(),
             resident: Gauge::default(),
             registry: Registry::default(),
         };
@@ -88,8 +100,10 @@ impl Metrics {
         registry.register_with_unit("storage_fetched", help, Unit::Bytes, metrics.storage_bytes.clone());
         let help = "Objects and ranges read from the object store, for any reason";
         registry.register("storage_reads", help, metrics.storage_reads.clone());
-        let help = "Storage requests that searches may still make right now, below 0 while in debt";
-        registry.register("storage_budget_available", help, metrics.budget.clone());
+        let help = "What is left of the free plans, by this server's reckoning";
+        registry.register("budget_left", help, metrics.budget.clone());
+        let help = "Bytes sent since the start, by the kernel's count if it can be read";
+        registry.register("process_sent_bytes", help, metrics.bytes_sent.clone());
         let help = "Resident memory, 0 where the system doesn't report it";
         registry.register_with_unit("process_resident_memory", help, Unit::Bytes, metrics.resident.clone());
         Self { registry, ..metrics }
@@ -131,8 +145,18 @@ impl Metrics {
         self.shed.inc();
     }
 
-    fn render(&self, budget: i64) -> Result<String, fmt::Error> {
-        self.budget.set(budget);
+    fn render(&self, left: Option<[(Period, Usage); 2]>, sent: u64) -> Result<String, fmt::Error> {
+        for (period, left) in left.into_iter().flatten() {
+            let period = match period {
+                Period::Day => "day",
+                Period::Month => "month",
+            };
+            for (unit, value) in [("reads", left.reads), ("bytes", left.bytes)] {
+                let value = i64::try_from(value).unwrap_or(i64::MAX);
+                self.budget.get_or_create(&BudgetLabels { period, unit }).set(value);
+            }
+        }
+        self.bytes_sent.set(sent);
         self.resident.set(resident_bytes().unwrap_or_default());
         let mut text = String::new();
         encode(&mut text, &self.registry)?;
@@ -171,7 +195,8 @@ fn resident_bytes() -> Option<u64> {
 }
 
 pub async fn handle(State(state): State<AppState>) -> Response {
-    match state.metrics().render(state.budget().available()) {
+    let metrics = state.metrics();
+    match metrics.render(state.budget().left(), state.traffic().sent(metrics.storage_reads().get())) {
         Ok(text) => ([(header::CONTENT_TYPE, CONTENT_TYPE)], text).into_response(),
         Err(error) => {
             tracing::error!(%error, "metrics could not be encoded");

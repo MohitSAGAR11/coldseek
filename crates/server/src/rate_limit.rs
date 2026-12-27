@@ -28,6 +28,28 @@ pub struct Rates {
     pub search: Rate,
     /// Searches that skip the cache. They count under `search` as well.
     pub fresh: Rate,
+    /// What serving one caller may send, so that nobody uses up what all share.
+    pub sent: SentRate,
+}
+
+/// In bytes, and paid afterwards, because what a search costs is known only then.
+/// Whoever still has something left may start another, and can end up in debt.
+#[derive(Debug, Clone, Copy)]
+pub struct SentRate {
+    pub burst: u64,
+    pub per_minute: u64,
+}
+
+impl SentRate {
+    fn time_for(self, bytes: u64) -> Duration {
+        let nanos = u128::from(bytes) * 60_000_000_000 / u128::from(self.per_minute.max(1));
+        Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+    }
+
+    fn wait(self, full_at: Instant, now: Instant) -> Option<Duration> {
+        let owed = full_at.saturating_duration_since(now);
+        owed.checked_sub(self.time_for(self.burst)).filter(|wait| !wait.is_zero())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,15 +88,16 @@ struct Buckets {
     any: Instant,
     search: Instant,
     fresh: Instant,
+    sent: Instant,
 }
 
 impl Buckets {
     fn full(now: Instant) -> Self {
-        Self { any: now, search: now, fresh: now }
+        Self { any: now, search: now, fresh: now, sent: now }
     }
     /// A caller whose buckets are full is the same as one never seen.
     fn is_full(&self, now: Instant) -> bool {
-        self.any <= now && self.search <= now && self.fresh <= now
+        self.any <= now && self.search <= now && self.fresh <= now && self.sent <= now
     }
 }
 
@@ -106,12 +129,33 @@ impl RateLimiter {
     }
 
     pub fn check_at(&self, client: ClientKey, cost: Cost, now: Instant) -> Result<(), Duration> {
+        self.update(client, now, |old| self.spend(old, cost, now))
+    }
+
+    /// Charges a caller for bytes that serving it has sent. Never refused.
+    pub fn charge(&self, client: ClientKey, bytes: u64) {
+        self.charge_at(client, bytes, Instant::now());
+    }
+
+    pub fn charge_at(&self, client: ClientKey, bytes: u64, now: Instant) {
+        let cost = self.rates.sent.time_for(bytes);
+        // A bill too long for the clock to hold is not worth more than this one.
+        let later = |sent: Instant| sent.max(now).checked_add(cost).unwrap_or(sent);
+        let _ = self.update(client, now, |old| Ok(Buckets { sent: later(old.sent), ..old }));
+    }
+
+    fn update(
+        &self,
+        client: ClientKey,
+        now: Instant,
+        change: impl FnOnce(Buckets) -> Result<Buckets, Duration>,
+    ) -> Result<(), Duration> {
         let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
         table.make_room(self.capacity, &client, now);
         let known = table.clients.contains_key(&client);
         let tracked = known || table.clients.len() < self.capacity;
         let old = if tracked { table.clients.get(&client).copied() } else { Some(table.overflow) };
-        let buckets = self.spend(old.unwrap_or_else(|| Buckets::full(now)), cost, now)?;
+        let buckets = change(old.unwrap_or_else(|| Buckets::full(now)))?;
         if tracked {
             table.clients.insert(client, buckets);
         } else {
@@ -126,6 +170,7 @@ impl RateLimiter {
         if cost == Cost::Any {
             return Ok(Buckets { any: rates.any.spend(old.any, now)?, ..old });
         }
+        rates.sent.wait(old.sent, now).map_or(Ok(()), Err)?;
         let search = rates.search.spend(old.search, now)?;
         let fresh = if cost == Cost::FreshSearch { rates.fresh.spend(old.fresh, now)? } else { old.fresh };
         Ok(Buckets { search, fresh, ..old })

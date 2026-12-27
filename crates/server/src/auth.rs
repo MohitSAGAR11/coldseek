@@ -1,4 +1,5 @@
-//! Bearer authentication for writes.
+//! Bearer authentication. The owner may write, read the metrics, and search with
+//! wider limits than guests.
 
 use std::fmt;
 
@@ -39,13 +40,26 @@ impl fmt::Debug for AdminToken {
 
 fn check(token: Option<&AdminToken>, headers: &HeaderMap) -> Result<(), ApiError> {
     let Some(token) = token else {
-        return Err(ApiError::new(StatusCode::FORBIDDEN, "writes_disabled", "writes are disabled on this server"));
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "writes_disabled",
+            "this needs the admin token, and the server has none",
+        ));
     };
     let given = headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()).and_then(bearer);
     match given {
         Some(given) if token.matches(given) => Ok(()),
         _ => Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "a valid bearer token is required")),
     }
+}
+
+/// Whether the owner is asking. No token at all means a guest, but a wrong one is
+/// an error, or a typing mistake would look like missing data.
+pub fn is_owner(state: &AppState, headers: &HeaderMap) -> Result<bool, ApiError> {
+    if !headers.contains_key(header::AUTHORIZATION) {
+        return Ok(false);
+    }
+    check(state.admin_token(), headers).map(|()| true)
 }
 
 fn bearer(value: &str) -> Option<&str> {

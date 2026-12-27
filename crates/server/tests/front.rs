@@ -5,7 +5,10 @@ mod common;
 use std::{io, time::Duration};
 
 use axum::http::{Method, StatusCode};
-use coldseek_server::{Config, serve::serve};
+use coldseek_server::{
+    Config,
+    serve::{Connections, serve},
+};
 use common::{App, Behave, app, app_with, request, with_header};
 use serde_json::json;
 use tokio::{
@@ -66,7 +69,7 @@ async fn metrics_count_requests_searches_and_storage() {
     app.search(r#"{"query":"q"}"#).await;
     app.search("{").await;
     app.send(request(Method::from_bytes(b"BREW").unwrap(), "/coffee-pot", "")).await;
-    let reply = app.send(request(Method::GET, "/metrics", "")).await;
+    let reply = app.admin(Method::GET, "/metrics", "").await;
     assert_eq!(reply.status, StatusCode::OK);
     for line in [
         r#"coldseek_http_requests_total{method="POST",route="/v1/ns/{ns}/search",status="200"} 1"#,
@@ -86,7 +89,7 @@ fn settings_have_the_documented_defaults() {
     let config = Config::parse(|_| None).unwrap();
     assert_eq!((config.port, config.dim, config.cache_bytes), (8080, 256, 128 << 20));
     assert!(config.admin_token.is_none() && config.cors_origin.is_none());
-    assert_eq!(config.mcp_namespace.as_str(), "arxiv");
+    assert_eq!(config.shown_namespace.as_str(), "arxiv");
 }
 
 #[test]
@@ -128,7 +131,11 @@ async fn run(app: &App, drain: Duration) -> Running {
     let wait = async move {
         let _ = stopped.await;
     };
-    Running { address, stop, server: tokio::spawn(serve(listener, app.router.clone(), wait, drain)) }
+    Running {
+        address,
+        stop,
+        server: tokio::spawn(serve(listener, app.router.clone(), wait, drain, Connections::default())),
+    }
 }
 
 async fn talk(address: std::net::SocketAddr) -> String {

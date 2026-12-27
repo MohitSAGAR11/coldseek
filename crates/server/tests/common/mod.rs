@@ -7,7 +7,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -24,7 +24,8 @@ use coldseek_core::{
         NamespaceStats, QueryTrace, SearchHit, SearchRequest, SearchResponse, SearchService, StorageRead, WriteAck,
     },
 };
-use coldseek_server::{AppState, Backend, Config, TextEmbedder, router};
+use coldseek_server::{AppState, Backend, Config, TextEmbedder, router, traffic::Traffic};
+use object_store::{ObjectStore, memory::InMemory};
 use prometheus_client::metrics::counter::Counter;
 use serde_json::Value;
 use tower::ServiceExt;
@@ -163,6 +164,7 @@ pub struct App {
     pub state: AppState,
     pub engine: Arc<FakeEngine>,
     pub embedder: Arc<FakeEmbedder>,
+    pub usage: Arc<dyn ObjectStore>,
 }
 
 pub fn config() -> Config {
@@ -179,11 +181,19 @@ pub fn app_with(behave: Behave, adjust: impl FnOnce(&mut Config)) -> App {
     app
 }
 
+/// An app whose budget keeps its ledger in `usage`.
+pub fn app_storing_usage_in(usage: Arc<dyn ObjectStore>) -> App {
+    let app = App { usage, ..starting_app(Behave::Answer, |_| {}) };
+    app.finish_starting();
+    app
+}
+
 /// An app whose port is open while the model is still loading.
 pub fn starting_app(behave: Behave, adjust: impl FnOnce(&mut Config)) -> App {
     let mut config = config();
     adjust(&mut config);
-    let state = AppState::new(&config);
+    // The kernel would count what other tests send.
+    let state = AppState::with(&config, Arc::new(Traffic::estimated()), Arc::new(SystemTime::now));
     let engine = Arc::new(FakeEngine {
         behave,
         storage_reads: state.metrics().storage_reads().clone(),
@@ -194,7 +204,8 @@ pub fn starting_app(behave: Behave, adjust: impl FnOnce(&mut Config)) -> App {
         opened: Mutex::default(),
         cache_drops: AtomicUsize::new(0),
     });
-    App { router: router(state.clone(), &config), state, engine, embedder: Arc::default() }
+    let usage = Arc::new(InMemory::new());
+    App { router: router(state.clone(), &config), state, engine, embedder: Arc::default(), usage }
 }
 
 pub struct Reply {
@@ -240,7 +251,8 @@ pub fn with_header(mut request: Request<Body>, name: &'static str, value: &str) 
 
 impl App {
     pub fn finish_starting(&self) {
-        self.state.set_backend(Backend { service: self.engine.clone(), embedder: self.embedder.clone() });
+        let (service, embedder, usage) = (self.engine.clone(), self.embedder.clone(), self.usage.clone());
+        self.state.set_backend(Backend { service, embedder, usage });
     }
     pub async fn send(&self, request: Request<Body>) -> Reply {
         let response = self.router.clone().oneshot(request).await.unwrap();

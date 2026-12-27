@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     client_ip::ClientKey,
     error::ApiError,
-    search::{self, SearchParams},
+    search::{self, Caller, SearchParams},
     state::AppState,
 };
 
@@ -136,7 +136,8 @@ impl PaperTools {
     async fn search(&self, query: PaperQuery, http: &Parts) -> Result<Papers, ApiError> {
         // The router names the caller before any request gets here.
         let client = *http.extensions.get::<ClientKey>().ok_or_else(ApiError::internal)?;
-        let reply = search::run(&self.state, client, self.state.mcp_namespace(), query.into_search()?).await?;
+        let caller = Caller { client, is_owner: false };
+        let reply = search::run(&self.state, caller, self.state.shown_namespace(), query.into_search()?).await?;
         Ok(Papers { papers: reply.response.hits.into_iter().map(Paper::from).collect() })
     }
 }

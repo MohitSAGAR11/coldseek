@@ -1,6 +1,9 @@
 //! What happens between the start of the process and the first visitor.
 
-use std::{io, time::Instant};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 
 use tokio::runtime::{Builder, Runtime};
 
@@ -11,6 +14,7 @@ use crate::{search, state::AppState};
 /// and timeouts waiting for all of its computing. More threads add no computing
 /// power, but let the operating system take turns between them.
 const MIN_THREADS: usize = 4;
+const CATCH_UP_EVERY: Duration = Duration::from_secs(60);
 
 pub fn runtime(cpus: usize) -> io::Result<Runtime> {
     Builder::new_multi_thread().worker_threads(cpus.max(MIN_THREADS)).enable_all().build()
@@ -22,12 +26,28 @@ pub fn runtime(cpus: usize) -> io::Result<Runtime> {
 /// If it fails the server carries on. The next search tries again, and reports
 /// the problem to whoever sent it.
 pub async fn open_namespace(state: &AppState) {
-    let namespace = state.mcp_namespace();
+    let namespace = state.shown_namespace();
     let started = Instant::now();
-    let opened = search::read_stats(state, namespace).await;
+    let opened = search::read_stats(state, namespace, false).await;
     let (namespace, took_ms) = (namespace.as_str(), started.elapsed().as_millis() as u64);
     match opened {
         Ok(stats) => tracing::info!(namespace, documents = stats.documents, took_ms, "namespace opened"),
         Err(error) => tracing::warn!(namespace, reason = error.code, took_ms, "namespace not opened in advance"),
+    }
+}
+
+/// Keeps the ledger of the budget close to the truth while nobody searches.
+pub async fn keep_books(state: &AppState) -> ! {
+    let backend = state.backend().await;
+    loop {
+        tokio::time::sleep(CATCH_UP_EVERY).await;
+        state.budget().catch_up(backend.usage.as_ref()).await;
+    }
+}
+
+/// Returns what is left of the budget's portion, after the last request.
+pub async fn close_books(state: &AppState) {
+    if state.is_ready() {
+        state.budget().give_back(state.backend().await.usage.as_ref()).await;
     }
 }

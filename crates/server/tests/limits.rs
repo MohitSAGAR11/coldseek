@@ -11,9 +11,10 @@ use axum::http::{Method, StatusCode};
 use coldseek_server::{
     Limits,
     client_ip::ClientKey,
-    rate_limit::{Cost, Rate, RateLimiter, Rates},
+    rate_limit::{Cost, Rate, RateLimiter, Rates, SentRate},
+    traffic::SENT_PER_READ,
 };
-use common::{App, Behave, Reply, VISITOR, app, app_with, from_visitor, request};
+use common::{App, Behave, Reply, TRACED, VISITOR, app, app_with, from_visitor, request};
 use serde_json::json;
 
 const SEARCH: &str = "/v1/ns/arxiv/search";
@@ -117,7 +118,8 @@ fn address(i: u32) -> ClientKey {
 }
 
 fn limiter(capacity: usize) -> RateLimiter {
-    let rates = Rates { any: slow(1), search: slow(2), fresh: slow(1) };
+    let sent = SentRate { burst: 1_000, per_minute: 60 };
+    let rates = Rates { any: slow(1), search: slow(2), fresh: slow(1), sent };
     RateLimiter::new(rates, capacity)
 }
 
@@ -133,6 +135,58 @@ fn a_bucket_refills_with_time() {
     assert!(at(60).is_err());
     assert_eq!([at(1000), at(1000)], [Ok(()); 2]);
     assert!(at(1000).is_err());
+}
+
+/// What a search costs is known only afterwards. So the last one may go over, and
+/// the caller waits until that is paid off.
+#[test]
+fn a_caller_who_used_much_waits_until_it_is_paid_off() {
+    let limiter = limiter(10);
+    let start = Instant::now();
+    let ask = |client, seconds| limiter.check_at(address(client), Cost::Search, start + Duration::from_secs(seconds));
+    limiter.charge_at(address(1), 999, start);
+    assert_eq!(ask(1, 0), Ok(()));
+    limiter.charge_at(address(1), 301, start);
+    assert_eq!(ask(1, 0), Err(Duration::from_secs(300)));
+    assert_eq!(ask(2, 0), Ok(()), "others don't pay for it");
+    assert_eq!(ask(1, 299), Err(Duration::from_secs(1)));
+    assert_eq!(ask(1, 300), Ok(()));
+    limiter.charge_at(address(3), u64::MAX, start);
+    assert!(ask(3, 1_000_000).is_err());
+}
+
+/// A real visitor tries about 20 different searches in a few minutes. Someone who
+/// never stops must leave most of the day's share to others.
+#[test]
+fn a_visitor_can_try_the_demo_but_not_use_it_up() {
+    let limits = Limits::default();
+    let sent = limits.rates.sent;
+    let new_search = 60 * SENT_PER_READ + 20_000;
+    assert!(sent.burst / new_search >= 30, "{}", sent.burst / new_search);
+    let all_day = sent.burst + sent.per_minute * 24 * 60;
+    let shared = limits.per_month.bytes / 8;
+    assert!(all_day <= shared / 2, "{all_day} of {shared}");
+}
+
+#[tokio::test]
+async fn searches_and_replies_count_against_the_visitor() {
+    // Room for one search, whichever way it goes.
+    let ready = |behave| {
+        app_with(behave, |config| config.limits.rates.sent = SentRate { burst: u64::from(TRACED), per_minute: 1 })
+    };
+    let hung_up = ready(Behave::Take(Duration::from_millis(100)));
+    let one = search_from(&hung_up, VISITOR, false);
+    assert!(tokio::time::timeout(Duration::from_millis(20), one).await.is_err());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let failed = ready(Behave::Fail(|| coldseek_core::Error::Storage("x".into())));
+    assert_eq!(search_from(&failed, VISITOR, false).await.status, StatusCode::INTERNAL_SERVER_ERROR);
+    let answered = ready(Behave::Answer);
+    assert_eq!(search_from(&answered, VISITOR, false).await.status, StatusCode::OK);
+    for app in [hung_up, failed, answered] {
+        assert_eq!(search_from(&app, VISITOR, false).await.code(), "rate_limited");
+        assert_eq!(app.send(request(Method::GET, "/v1/ns/arxiv/stats", "")).await.code(), "rate_limited");
+        assert_ne!(search_from(&app, "198.51.100.7", false).await.status, StatusCode::TOO_MANY_REQUESTS);
+    }
 }
 
 #[test]

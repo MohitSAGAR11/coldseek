@@ -7,8 +7,9 @@ use coldseek_core::keys::Namespace;
 
 use crate::{
     auth::{AdminToken, MIN_TOKEN_BYTES},
-    budget::MIN_READS_PER_MONTH,
-    rate_limit::{Rate, Rates},
+    budget::Usage,
+    rate_limit::{Rate, Rates, SentRate},
+    serve::Connections,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -27,9 +28,9 @@ pub struct Config {
     /// `None` disables every write.
     pub admin_token: Option<AdminToken>,
     pub cors_origin: Option<HeaderValue>,
-    /// The namespace of the demo. The MCP tool searches it, since its callers
-    /// don't name one, and it is opened as soon as the server is ready.
-    pub mcp_namespace: Namespace,
+    /// The namespace of the demo, and the only one guests can see. It is opened
+    /// as soon as the server is ready.
+    pub shown_namespace: Namespace,
     pub limits: Limits,
 }
 
@@ -41,15 +42,19 @@ pub struct Limits {
     pub batch_items: usize,
     pub query_chars: usize,
     pub probes: usize,
+    /// Results per search, and conditions in a filter, without the admin token.
+    pub guest_k: usize,
+    pub guest_filter_conditions: usize,
     pub concurrent_searches: usize,
     pub concurrent_writes: usize,
     pub request_timeout: Duration,
     pub write_timeout: Duration,
     pub rates: Rates,
-    /// What anonymous callers may make storage do. See `budget`.
-    pub storage_reads_per_month: u64,
+    /// What may be used of the free plans. See `budget`.
+    pub per_month: Usage,
     /// How many callers the rate limiter remembers.
     pub tracked_clients: usize,
+    pub connections: Connections,
 }
 
 impl Default for Limits {
@@ -60,6 +65,8 @@ impl Default for Limits {
             batch_items: 1000,
             query_chars: 512,
             probes: 128,
+            guest_k: 20,
+            guest_filter_conditions: 32,
             concurrent_searches: 8,
             concurrent_writes: 2,
             request_timeout: Duration::from_secs(15),
@@ -68,11 +75,14 @@ impl Default for Limits {
                 any: Rate { burst: 60, per_minute: 300 },
                 search: Rate { burst: 20, per_minute: 30 },
                 fresh: Rate { burst: 5, per_minute: 6 },
+                // About 30 different searches at once and one more a minute.
+                sent: SentRate { burst: 3_000_000, per_minute: 100_000 },
             },
-            // Cloudflare R2 gives 10 million a month for free. The rest is for
-            // writes, compaction and restarts that aren't caused by sleeping.
-            storage_reads_per_month: 8_000_000,
+            // Cloudflare R2 has 10 million reads a month for free, and Render 5 GB
+            // of bytes sent, for all services of an account together.
+            per_month: Usage { reads: 8_000_000, bytes: 3_000_000_000 },
             tracked_clients: 20_000,
+            connections: Connections::default(),
         }
     }
 }
@@ -95,8 +105,8 @@ impl Config {
             cache_bytes: cache_mb.saturating_mul(1 << 20),
             admin_token: get("COLDSEEK_ADMIN_TOKEN").map(|token| admin_token(&token)).transpose()?,
             cors_origin: get("COLDSEEK_CORS_ORIGIN").map(|origin| cors_origin(&origin)).transpose()?,
-            mcp_namespace: Namespace::new(&namespace).map_err(|e| invalid("COLDSEEK_NAMESPACE", e.to_string()))?,
-            limits: Limits { storage_reads_per_month: storage_reads(get)?, ..Limits::default() },
+            shown_namespace: Namespace::new(&namespace).map_err(|e| invalid("COLDSEEK_NAMESPACE", e.to_string()))?,
+            limits: Limits { per_month: per_month(get)?, ..Limits::default() },
         })
     }
 }
@@ -113,13 +123,12 @@ fn number<T: std::str::FromStr>(
     get(name).map_or(Ok(default), |text| text.trim().parse().map_err(|_| invalid(name, "not a valid number")))
 }
 
-fn storage_reads(get: impl Fn(&'static str) -> Option<String>) -> Result<u64, ConfigError> {
-    const NAME: &str = "COLDSEEK_STORAGE_READS_PER_MONTH";
-    let reads = number(get, NAME, Limits::default().storage_reads_per_month)?;
-    if reads < MIN_READS_PER_MONTH {
-        return Err(invalid(NAME, format!("must be at least {MIN_READS_PER_MONTH}, or no search could ever run")));
-    }
-    Ok(reads)
+fn per_month(get: impl Fn(&'static str) -> Option<String>) -> Result<Usage, ConfigError> {
+    let default = Limits::default().per_month;
+    Ok(Usage {
+        reads: number(&get, "COLDSEEK_STORAGE_READS_PER_MONTH", default.reads)?,
+        bytes: number(&get, "COLDSEEK_BYTES_SENT_PER_MONTH", default.bytes)?,
+    })
 }
 
 /// The value itself stays out of the error, which ends up in the log.

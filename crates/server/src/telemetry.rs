@@ -11,10 +11,11 @@ use axum::{
     middleware::Next,
     response::Response,
 };
+use http_body::Body as _;
 use tracing::Instrument;
 use tracing_subscriber::EnvFilter;
 
-use crate::state::AppState;
+use crate::{state::AppState, traffic::SENT_PER_REPLY};
 
 /// Set by Render, and shown in its own request log.
 const REQUEST_ID: &str = "rndr-id";
@@ -41,6 +42,7 @@ pub async fn record(State(state): State<AppState>, request: Request, next: Next)
     let response = next.run(request).instrument(span.clone()).await;
     let status = response.status();
     state.metrics().http(&method, &route, status);
+    state.traffic().replied(sent_for(&response));
     let took_ms = started.elapsed().as_millis() as u64;
     let _entered = span.enter();
     // The platform polls this one every few seconds.
@@ -50,6 +52,12 @@ pub async fn record(State(state): State<AppState>, request: Request, next: Next)
         tracing::info!(status = status.as_u16(), took_ms, "handled");
     }
     response
+}
+
+/// Bytes that a reply puts on the wire, roughly.
+pub fn sent_for(response: &Response) -> u64 {
+    let size = response.body().size_hint();
+    size.upper().unwrap_or(size.lower()) + SENT_PER_REPLY
 }
 
 fn request_id(headers: &HeaderMap) -> &str {

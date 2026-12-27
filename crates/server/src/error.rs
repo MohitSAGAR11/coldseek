@@ -11,6 +11,8 @@ use axum::{
 use coldseek_core::Error;
 use serde_json::json;
 
+use crate::budget::{Period, Refusal};
+
 /// Caller-supplied text can be echoed inside an error, so its size is bounded.
 const MAX_MESSAGE_CHARS: usize = 300;
 
@@ -50,12 +52,22 @@ impl ApiError {
         Self::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", message).retry_in(wait)
     }
     /// The visitor asking may not have used any of it, so this doesn't blame them.
-    pub fn budget_used_up(wait: Duration) -> Self {
-        let message = format!(
-            "this demo runs on a free storage allowance, which is used up for now; try again in {} s",
-            whole_seconds(wait)
-        );
-        Self::new(StatusCode::TOO_MANY_REQUESTS, "budget_used_up", message).retry_in(wait)
+    pub fn no_budget(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::UsedUp { period, wait } => {
+                let message = match period {
+                    Period::Day => {
+                        "this demo runs on free plans and has used its share for today; it resets at 00:00 UTC"
+                    }
+                    Period::Month => "this demo runs on free plans and has used them up for this month",
+                };
+                Self::new(StatusCode::TOO_MANY_REQUESTS, "budget_used_up", message).retry_in(wait)
+            }
+            Refusal::Unavailable { wait } => {
+                let message = "the server can't tell what is left of its free plans, so searches wait";
+                Self::new(StatusCode::SERVICE_UNAVAILABLE, "budget_unknown", message).retry_in(wait)
+            }
+        }
     }
     fn retry_in(self, wait: Duration) -> Self {
         Self { retry_after: Some(wait), ..self }

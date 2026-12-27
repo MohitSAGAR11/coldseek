@@ -27,10 +27,10 @@ pub fn router(state: AppState, config: &Config) -> Router {
         .route("/v1/ns/{ns}/search", post(search::handle))
         .layer(DefaultBodyLimit::max(limits.search_body_bytes))
         .route("/v1/ns/{ns}/stats", get(search::stats))
-        .route("/metrics", get(metrics::handle))
         .route("/mcp", post_service(mcp::service(state.clone())));
     // The route layer runs only for these routes, so an unknown path stays a 404.
-    let cache = Router::new()
+    let owner = Router::new()
+        .route("/metrics", get(metrics::handle))
         .route("/v1/admin/cache/drop", post(writes::drop_cache))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth::require_admin));
     let writes = Router::new()
@@ -42,7 +42,7 @@ pub fn router(state: AppState, config: &Config) -> Router {
     // Once a write has started, only "unknown" is an honest answer.
     let write_by: Deadline = (limits.write_timeout, ApiError::uncertain);
     let limited = reads
-        .merge(cache)
+        .merge(owner)
         .layer(middleware::from_fn_with_state(answer_by, deadline))
         .merge(writes.layer(middleware::from_fn_with_state(write_by, deadline)))
         .layer(middleware::from_fn_with_state(state.clone(), identify));
@@ -84,7 +84,8 @@ fn cors(origin: HeaderValue) -> CorsLayer {
         .max_age(PREFLIGHT_MAX_AGE)
 }
 
-/// Names the caller for later layers and applies the limit every request pays.
+/// Names the caller for later layers, applies the limit every request pays, and
+/// charges the caller for the reply.
 async fn identify(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -96,7 +97,12 @@ async fn identify(
         return error.into_response();
     }
     request.extensions_mut().insert(client);
-    next.run(request).await
+    let response = next.run(request).await;
+    // Or someone who keeps asking would never get out of debt.
+    if response.status() != StatusCode::TOO_MANY_REQUESTS {
+        state.limiter().charge(client, telemetry::sent_for(&response));
+    }
+    response
 }
 
 type Deadline = (Duration, fn() -> ApiError);

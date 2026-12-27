@@ -33,22 +33,26 @@ async fn run() -> Result<(), Failure> {
     let threads = Handle::current().metrics().num_workers();
     tracing::info!(port = config.port, writes = config.admin_token.is_some(), threads, "listening");
 
+    let connections = config.limits.connections;
     let reads = state.metrics().storage_reads().clone();
     let loading = tokio::task::spawn_blocking(move || load(&config, reads));
     tokio::select! {
-        result = serve::serve(listener, app, stop, serve::DRAIN_TIME) => Ok(result?),
-        error = finish_loading(loading, state) => Err(error),
+        result = serve::serve(listener, app, stop, serve::DRAIN_TIME, connections) => {
+            startup::close_books(&state).await;
+            Ok(result?)
+        }
+        error = finish_loading(loading, &state) => Err(error),
     }
 }
 
 /// Returns only if loading failed.
-async fn finish_loading(loading: JoinHandle<Result<Backend, Failure>>, state: AppState) -> Failure {
+async fn finish_loading(loading: JoinHandle<Result<Backend, Failure>>, state: &AppState) -> Failure {
     match loading.await {
         Ok(Ok(backend)) => {
             state.set_backend(backend);
             tracing::info!("ready");
-            startup::open_namespace(&state).await;
-            std::future::pending().await
+            startup::open_namespace(state).await;
+            startup::keep_books(state).await
         }
         Ok(Err(error)) => error,
         Err(panic) => panic.into(),
@@ -58,9 +62,11 @@ async fn finish_loading(loading: JoinHandle<Result<Backend, Failure>>, state: Ap
 fn load(config: &Config, reads: Counter) -> Result<Backend, Failure> {
     let embedder = Embedder::load(&config.model_dir, config.dim)?;
     let store = Arc::new(MeteredStore::new(coldseek_storage::store_from_env()?, reads));
-    let engine =
-        Engine::new(store, EngineConfig { dim: config.dim, cache_bytes: config.cache_bytes, ..Default::default() });
-    Ok(Backend { service: Arc::new(engine), embedder: Arc::new(embedder) })
+    let engine = Engine::new(
+        store.clone(),
+        EngineConfig { dim: config.dim, cache_bytes: config.cache_bytes, ..Default::default() },
+    );
+    Ok(Backend { service: Arc::new(engine), embedder: Arc::new(embedder), usage: store })
 }
 
 #[cfg(unix)]

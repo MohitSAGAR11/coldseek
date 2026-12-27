@@ -41,11 +41,11 @@ async fn defaults_follow_the_contract() {
 async fn every_option_reaches_the_engine() {
     let app = app();
     let filter = json!({"eq": {"attr": "categories", "value": "cs.DB"}});
-    let body = json!({"query": "q", "mode": "vector", "k": 100, "filter": filter, "probes": 128, "fresh": true});
+    let body = json!({"query": "q", "mode": "vector", "k": 20, "filter": filter, "probes": 128, "fresh": true});
     assert_eq!(app.search(body.to_string()).await.status, StatusCode::OK);
     let searches = app.engine.searches.lock().unwrap();
     let request = &searches[0].1;
-    assert_eq!((request.mode, request.k, request.probes, request.fresh), (Mode::Vector, 100, Some(128), true));
+    assert_eq!((request.mode, request.k, request.probes, request.fresh), (Mode::Vector, 20, Some(128), true));
     let expected = Filter::Eq { attr: "categories".into(), value: AttrValue::Str("cs.DB".into()) };
     assert_eq!(request.filter, Some(expected));
 }
@@ -70,7 +70,6 @@ async fn values_outside_the_limits_are_rejected_before_the_engine() {
         json!({"query": "x".repeat(513)}),
         json!({"query": "zzz no such words"}),
         json!({"query": "q", "k": 0}),
-        json!({"query": "q", "k": 101}),
         json!({"query": "q", "probes": 0}),
         json!({"query": "q", "probes": 129}),
         json!({"query": "q", "filter": {"or": wide}}),
@@ -209,11 +208,14 @@ async fn a_panic_is_a_generic_500() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_slow_search_times_out_and_gives_its_slot_back() {
-    let app = app_with(Behave::Take(Duration::from_secs(3600)), |config| config.limits.concurrent_searches = 1);
+async fn a_slow_search_times_out_and_gives_its_slot_back_when_it_ends() {
+    let app = app_with(Behave::Take(Duration::from_secs(40)), |config| config.limits.concurrent_searches = 1);
+    let search = || app.search(json!({"query": "q", "mode": "text"}).to_string());
     for _ in 0..3 {
-        let reply = app.search(json!({"query": "q", "mode": "text"}).to_string()).await;
+        let reply = search().await;
         assert_eq!((reply.status, reply.code().as_str()), (StatusCode::GATEWAY_TIMEOUT, "timeout"));
+        assert_eq!(search().await.code(), "overloaded", "it is still running");
+        tokio::time::sleep(Duration::from_secs(30)).await;
     }
 }
 

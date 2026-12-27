@@ -1,85 +1,412 @@
-//! The limit on what anonymous callers can make object storage cost.
+//! The monthly budget of storage reads and bytes sent, and its ledger.
 
 mod common;
 
 use std::{
-    sync::{Arc, atomic::Ordering},
-    time::{Duration, Instant},
+    ops::Range,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, SystemTime},
 };
 
 use axum::http::{Method, StatusCode};
-use coldseek_core::{
-    Attrs, Document, Error,
-    keys::Namespace,
-    service::{Mode, SearchRequest, SearchService},
-};
-use coldseek_engine::{Engine, EngineConfig};
+use chrono::{DateTime, NaiveDate, Utc};
 use coldseek_server::{
     Config,
-    budget::{Allowance, MIN_READS_PER_MONTH, RESERVE},
-    meter::MeteredStore,
-    metrics::requests,
+    budget::{Budget, Clock, LEAST_PORTION, Ledger, Meters, Period, Refusal, Usage},
+    traffic::{SENT_PER_READ, Traffic, sent_in},
 };
-use common::{App, Behave, METERED, Reply, SECRET, TRACED, app_with, from_visitor, request, with_header};
-use object_store::memory::InMemory;
+use common::{App, Behave, METERED, Reply, app_with, from_visitor, request, with_header};
+use futures::future::join_all;
+use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory};
 use prometheus_client::metrics::counter::Counter;
 use serde_json::json;
 
 const MINUTE: Duration = Duration::from_secs(60);
-const LONGEST_MONTH: Duration = Duration::from_secs(31 * 24 * 60 * 60);
+const HOUR: Duration = Duration::from_secs(60 * 60);
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// The smallest budget there is: room for one search, with nothing to spare. It
-/// earns a read every 3 seconds, too slow to disturb what a test counts.
-fn tight(behave: Behave) -> App {
-    app_with(behave, |config| config.limits.storage_reads_per_month = MIN_READS_PER_MONTH)
+fn at(time: &str) -> SystemTime {
+    format!("{time}:00Z").parse::<DateTime<Utc>>().unwrap().into()
 }
 
-/// Each one from a different visitor, so that only the shared budget applies.
+/// One server process. Several can share a bucket and a clock.
+struct Server {
+    budget: Arc<Budget>,
+    meters: Meters,
+}
+
+struct World {
+    bucket: Arc<dyn ObjectStore>,
+    now: Arc<Mutex<SystemTime>>,
+    caps: Usage,
+}
+
+impl World {
+    fn new(start: &str, caps: Usage) -> Self {
+        Self { bucket: Arc::new(InMemory::new()), now: Arc::new(Mutex::new(at(start))), caps }
+    }
+
+    fn clock(&self) -> Clock {
+        let now = self.now.clone();
+        Arc::new(move || *now.lock().unwrap())
+    }
+
+    fn pass(&self, time: Duration) {
+        *self.now.lock().unwrap() += time;
+    }
+
+    fn start(&self) -> Server {
+        let meters = Meters { reads: Counter::default(), traffic: Arc::new(Traffic::estimated()) };
+        Server { budget: Arc::new(Budget::new(self.caps, meters.clone(), self.clock())), meters }
+    }
+
+    async fn ledger(&self, month: &str) -> Option<Ledger> {
+        let day: NaiveDate = format!("{month}-01").parse().unwrap();
+        let found = self.bucket.get(&Ledger::path(day)).await.ok()?;
+        Some(serde_json::from_slice(&found.bytes().await.unwrap()).unwrap())
+    }
+}
+
+impl Server {
+    /// Each read sends `SENT_PER_READ` bytes as well.
+    fn use_up(&self, reads: u64) {
+        self.meters.reads.inc_by(reads);
+    }
+
+    /// Searches until refused, and returns what that used.
+    async fn exhaust(&self, world: &World, reads_each: u64) -> (u64, Refusal) {
+        let mut used = 0;
+        loop {
+            if let Err(refusal) = self.budget.admit(world.bucket.as_ref()).await {
+                return (used, refusal);
+            }
+            self.use_up(reads_each);
+            used += reads_each;
+            assert!(used < 100_000_000, "nothing ever stops it");
+        }
+    }
+}
+
+fn reads(reads: u64) -> Usage {
+    Usage { reads, bytes: u64::MAX / 4 }
+}
+
+#[tokio::test]
+async fn a_day_ends_at_an_eighth_of_the_month_and_a_month_at_its_cap() {
+    let world = World::new("2026-12-01T10:00", reads(80_000));
+    let server = world.start();
+    let mut total = 0;
+    for days_left in (23..=31).rev() {
+        let (used, refusal) = server.exhaust(&world, 60).await;
+        total += used;
+        // It is 10 o'clock. Eight days use up the month.
+        let expected = if days_left > 24 {
+            Refusal::UsedUp { period: Period::Day, wait: 14 * HOUR }
+        } else {
+            Refusal::UsedUp { period: Period::Month, wait: (days_left - 1) * DAY + 14 * HOUR }
+        };
+        assert_eq!(refusal, expected, "{days_left} days left, after {total}");
+        world.pass(DAY);
+    }
+    assert!((80_000..80_000 + 60).contains(&total), "{total}");
+
+    // The new month has a ledger of its own.
+    world.pass(30 * DAY);
+    assert!(server.exhaust(&world, 60).await.0 >= 10_000);
+    assert!(world.ledger("2027-01").await.unwrap().month.reads >= 10_000);
+}
+
+/// The host stops the server after 15 idle minutes, and any visitor starts it again.
+#[tokio::test]
+async fn no_number_of_restarts_gets_past_the_caps() {
+    for clean in [true, false] {
+        let world = World::new("2026-12-01T00:00", reads(8_000_000));
+        let mut used = 0;
+        for _ in 0..31 * 24 * 4 {
+            let server = world.start();
+            let mut now = 0;
+            while now < 5_000 && server.budget.admit(world.bucket.as_ref()).await.is_ok() {
+                server.use_up(60);
+                now += 60;
+            }
+            used += now;
+            if clean {
+                server.budget.give_back(world.bucket.as_ref()).await;
+            }
+            world.pass(15 * MINUTE);
+        }
+        let written = world.ledger("2026-12").await.unwrap().month.reads;
+        assert!(used <= 8_000_000 + 60 && written >= used, "clean {clean}: used {used}, wrote down {written}");
+        // A crash wastes the rest of a portion, but never most of the month.
+        let least = if clean { 7_990_000 } else { 5_000_000 };
+        assert!(used >= least, "clean {clean}: only {used} could be used");
+    }
+}
+
+/// What a bare restart costs, if nothing is searched at all.
+#[test]
+fn restarts_all_month_waste_less_than_a_fifth_of_reads_and_half_of_bytes() {
+    let restarts = 31 * 24 * 4;
+    assert!(restarts * LEAST_PORTION.reads <= 8_000_000 / 5, "{}", restarts * LEAST_PORTION.reads);
+    assert!(restarts * LEAST_PORTION.bytes <= 3_000_000_000 / 2, "{}", restarts * LEAST_PORTION.bytes);
+}
+
+#[tokio::test]
+async fn a_clean_stop_returns_what_was_not_used() {
+    let world = World::new("2026-12-05T10:00", reads(8_000_000));
+    let server = world.start();
+    server.budget.admit(world.bucket.as_ref()).await.unwrap();
+    assert!(world.ledger("2026-12").await.unwrap().month.reads >= LEAST_PORTION.reads, "written down before use");
+    server.use_up(7);
+    server.budget.give_back(world.bucket.as_ref()).await;
+    let ledger = world.ledger("2026-12").await.unwrap();
+    assert_eq!((ledger.month.reads, ledger.today.reads, ledger.day.as_str()), (7, 7, "2026-12-05"));
+}
+
+#[tokio::test]
+async fn two_servers_share_one_budget() {
+    let world = World::new("2026-12-01T10:00", reads(80_000));
+    let servers = [world.start(), world.start(), world.start()];
+    let used = join_all(servers.iter().map(|server| server.exhaust(&world, 60))).await;
+    let total: u64 = used.iter().map(|(used, _)| used).sum();
+    assert!((9_000..=10_000 + 3 * 60).contains(&total), "{total}");
+}
+
+/// Bytes run out first if replies are large, and reads if they aren't.
+#[tokio::test]
+async fn either_cap_is_enough_to_stop() {
+    let world = World::new("2026-12-01T10:00", Usage { reads: u64::MAX / 4, bytes: 800_000_000 });
+    let server = world.start();
+    let (used, refusal) = server.exhaust(&world, 60).await;
+    assert!(used * SENT_PER_READ >= 100_000_000 && (used - 60) * SENT_PER_READ < 100_000_000, "{used}");
+    assert!(matches!(refusal, Refusal::UsedUp { period: Period::Day, .. }));
+}
+
+/// A flood of refused requests sends bytes without ever asking for a portion.
+#[tokio::test]
+async fn bytes_nobody_asked_for_are_written_down_too() {
+    let world = World::new("2026-12-01T10:00", Usage { reads: 8_000_000, bytes: 3_000_000_000 });
+    let server = world.start();
+    server.budget.admit(world.bucket.as_ref()).await.unwrap();
+    server.budget.catch_up(world.bucket.as_ref()).await;
+    let before = world.ledger("2026-12").await.unwrap();
+    server.meters.traffic.replied(500_000_000);
+    server.budget.catch_up(world.bucket.as_ref()).await;
+    let after = world.ledger("2026-12").await.unwrap();
+    assert!(after.today.bytes >= 500_000_000, "{before:?} {after:?}");
+    // That is more than a day's worth, and tomorrow starts afresh.
+    assert!(server.budget.admit(world.bucket.as_ref()).await.is_err());
+    world.pass(DAY);
+    assert!(server.budget.admit(world.bucket.as_ref()).await.is_ok());
+}
+
+/// Portions grow with use, or a busy hour would write the same object many times.
+#[tokio::test]
+async fn a_busy_day_needs_few_writes() {
+    let bucket = Arc::new(Flaky::default());
+    let world = World { bucket: bucket.clone(), ..World::new("2026-12-01T10:00", reads(8_000_000)) };
+    let (used, _) = world.start().exhaust(&world, 60).await;
+    assert!(used >= 1_000_000);
+    let writes = bucket.writes.load(Ordering::SeqCst);
+    assert!((5..=70).contains(&writes), "{writes}");
+}
+
+#[tokio::test]
+async fn a_burst_writes_the_ledger_once() {
+    let bucket = Arc::new(Flaky::default());
+    let world = World { bucket: bucket.clone(), ..World::new("2026-12-01T10:00", reads(8_000_000)) };
+    let server = world.start();
+    let burst = (0..30).map(|_| server.budget.admit(world.bucket.as_ref()));
+    assert!(join_all(burst).await.iter().all(Result::is_ok));
+    assert_eq!(bucket.writes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn without_the_ledger_guests_are_refused_and_soon_let_in_again() {
+    let bucket = Arc::new(Flaky::default());
+    let world = World { bucket: bucket.clone(), ..World::new("2026-12-01T10:00", reads(8_000_000)) };
+    let server = world.start();
+    bucket.broken.store(true, Ordering::SeqCst);
+    for _ in 0..10 {
+        let refused = server.budget.admit(world.bucket.as_ref()).await;
+        assert!(matches!(refused, Err(Refusal::Unavailable { .. })), "{refused:?}");
+    }
+    assert_eq!(bucket.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(bucket.tries.load(Ordering::SeqCst), 1, "an outage must not be answered with a flood");
+
+    bucket.broken.store(false, Ordering::SeqCst);
+    world.pass(Duration::from_secs(5));
+    assert!(server.budget.admit(world.bucket.as_ref()).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_damaged_ledger_counts_as_none_left() {
+    let world = World::new("2026-12-01T10:00", reads(8_000_000));
+    let path = Ledger::path("2026-12-01".parse().unwrap());
+    world.bucket.put(&path, "{\"month\":".into()).await.unwrap();
+    let refused = world.start().budget.admit(world.bucket.as_ref()).await;
+    assert!(matches!(refused, Err(Refusal::Unavailable { .. })), "{refused:?}");
+}
+
+#[tokio::test]
+async fn a_new_month_does_not_inherit_the_old_portion() {
+    let world = World::new("2026-12-31T23:59", reads(8_000_000));
+    let server = world.start();
+    server.budget.admit(world.bucket.as_ref()).await.unwrap();
+    server.use_up(10);
+    world.pass(MINUTE);
+    server.budget.admit(world.bucket.as_ref()).await.unwrap();
+    server.use_up(5);
+    server.budget.give_back(world.bucket.as_ref()).await;
+    assert_eq!(world.ledger("2027-01").await.unwrap().month.reads, 5);
+    assert_eq!(world.ledger("2026-12").await.unwrap().month.reads, LEAST_PORTION.reads);
+}
+
+/// Counts writes, and fails on demand.
+#[derive(Debug, Default)]
+struct Flaky {
+    inner: InMemory,
+    broken: AtomicBool,
+    tries: AtomicUsize,
+    writes: AtomicUsize,
+}
+
+impl std::fmt::Display for Flaky {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Flaky")
+    }
+}
+
+impl Flaky {
+    async fn act(&self) -> object_store::Result<()> {
+        tokio::task::yield_now().await;
+        self.tries.fetch_add(1, Ordering::SeqCst);
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(object_store::Error::Generic { store: "flaky", source: "down".into() });
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Flaky {
+    async fn put_opts(
+        &self,
+        at: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        options: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.act().await?;
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.inner.put_opts(at, payload, options).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        at: &object_store::path::Path,
+        options: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(at, options).await
+    }
+    async fn get_opts(
+        &self,
+        at: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.act().await?;
+        self.inner.get_opts(at, options).await
+    }
+    fn delete_stream(
+        &self,
+        keys: futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(keys)
+    }
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// From a container on the default Docker network.
+#[test]
+fn bytes_sent_come_from_every_interface_but_the_loopback() {
+    let table = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:  111111     100    0    0    0     0          0         0   111111     100    0    0    0     0       0          0
+  eth0:51234567   40000    0    0    0     0          0         0  7654321   20000    0    0    0     0       0          0
+  eth1:     500       5    0    0    0     0          0         0      679       7    0    0    0     0       0          0
+";
+    assert_eq!(sent_in(table), Some(7_655_000));
+    let only_loopback = table.lines().take(3).collect::<Vec<_>>().join("\n");
+    assert_eq!(sent_in(&only_loopback), None);
+    assert_eq!(sent_in(""), None);
+}
+
+#[test]
+fn bytes_are_estimated_where_the_count_is_missing_or_stands_still() {
+    let count = Arc::new(Mutex::new(None));
+    let traffic = |first| {
+        *count.lock().unwrap() = first;
+        let count = count.clone();
+        Traffic::counted_by(move || *count.lock().unwrap())
+    };
+    for first in [None, Some(0), Some(5_000)] {
+        let traffic = traffic(first);
+        traffic.replied(10_000);
+        assert_eq!(traffic.sent(3), 10_000 + 3 * SENT_PER_READ, "{first:?}");
+    }
+    let counted = traffic(Some(5_000));
+    counted.replied(10_000);
+    *count.lock().unwrap() = Some(45_000);
+    assert_eq!(counted.sent(3), 40_000, "only what was sent since the start");
+    // An unreadable count doesn't take back what is known.
+    *count.lock().unwrap() = None;
+    assert_eq!(counted.sent(3), 40_000);
+}
+
+// Through the router.
+
+/// Enough for a day of one search, which is let in as long as anything is left.
+fn tight(behave: Behave) -> App {
+    app_with(behave, |config| config.limits.per_month.reads = 8 * METERED)
+}
+
 async fn search(app: &App, visitor: usize) -> Reply {
     let body = json!({"query": "q", "mode": "text"}).to_string();
     app.send(from_visitor(&format!("203.0.113.{visitor}"), Method::POST, "/v1/ns/arxiv/search", body)).await
 }
 
-/// How much `action` costs.
-async fn charged<T>(app: &App, action: impl Future<Output = T>) -> (T, i64) {
-    let before = app.state.budget().available();
-    let result = action.await;
-    (result, before - app.state.budget().available())
-}
-
 fn assert_used_up(reply: &Reply) {
     assert_eq!((reply.status, reply.code().as_str()), (StatusCode::TOO_MANY_REQUESTS, "budget_used_up"));
     let wait: u64 = reply.header("retry-after").unwrap().parse().unwrap();
-    assert!(wait >= 1);
+    assert!((1..=24 * 60 * 60).contains(&wait), "{wait}");
     let message = reply.json()["error"]["message"].as_str().unwrap().to_owned();
-    assert!(message.contains("storage") && message.contains(&format!("{wait} s")), "{message}");
+    assert!(message.contains("free") && message.contains("today"), "{message}");
 }
 
 #[tokio::test]
-async fn a_search_is_charged_what_its_trace_reports() {
-    let app = tight(Behave::Answer);
-    assert_eq!(charged(&app, search(&app, 1)).await.1, i64::from(TRACED));
-}
-
-#[tokio::test]
-async fn searches_are_refused_once_the_budget_is_used_up() {
-    let app = tight(Behave::Answer);
-    assert_eq!(search(&app, 1).await.status, StatusCode::OK);
-    assert_used_up(&search(&app, 2).await);
-    assert_eq!(app.engine.searches.lock().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn the_wait_is_the_time_it_takes_to_earn_what_is_missing() {
-    let app = tight(Behave::Answer);
-    search(&app, 1).await;
-    let wait: u64 = search(&app, 2).await.header("retry-after").unwrap().parse().unwrap();
-    let per_read = LONGEST_MONTH.as_secs() / MIN_READS_PER_MONTH;
-    assert!((wait as i64 - (u64::from(TRACED) * per_read) as i64).abs() <= per_read as i64, "{wait}");
-}
-
-#[tokio::test]
-async fn the_mcp_tool_shares_the_budget() {
+async fn searches_statistics_and_the_mcp_tool_draw_on_one_budget() {
+    let stats = || request(Method::GET, "/v1/ns/arxiv/stats", "");
     let call = || {
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                           "params": {"name": "search_papers", "arguments": {"query": "cold storage"}}});
@@ -87,214 +414,90 @@ async fn the_mcp_tool_shares_the_budget() {
         let request = with_header(request(Method::POST, "/mcp", body.to_string()), "accept", accept);
         with_header(request, "host", "coldseek.onrender.com")
     };
-    let app = tight(Behave::Answer);
-    let (reply, cost) = charged(&app, app.send(call())).await;
-    assert_eq!((reply.json()["result"]["isError"].as_bool(), cost), (Some(false), i64::from(TRACED)), "{}", reply.text);
-    let refused = app.send(call()).await.json();
-    assert_eq!(refused["result"]["isError"], true, "{refused}");
-    assert!(refused["result"]["content"][0]["text"].as_str().unwrap().contains("storage"), "{refused}");
-}
-
-/// Statistics don't report what they read, so the meter on the store says.
-#[tokio::test]
-async fn statistics_are_charged_what_they_read() {
-    let stats = || request(Method::GET, "/v1/ns/arxiv/stats", "");
-    let app = tight(Behave::Answer);
-    let (reply, cost) = charged(&app, app.send(stats())).await;
-    assert_eq!((reply.status, cost), (StatusCode::OK, METERED as i64));
-    assert_used_up(&app.send(stats()).await);
-}
-
-#[tokio::test]
-async fn a_failed_search_is_charged_for_the_worst() {
-    for (metered, expected) in [(3, RESERVE), (RESERVE + 50, RESERVE + 50)] {
-        let app = tight(Behave::Fail(|| Error::Storage(SECRET.into())));
-        app.engine.metered.store(metered, Ordering::SeqCst);
-        let (reply, cost) = charged(&app, search(&app, 1)).await;
-        assert_eq!((reply.status, cost), (StatusCode::INTERNAL_SERVER_ERROR, expected as i64));
+    for first in 0..3 {
+        let app = tight(Behave::Answer);
+        let served = match first {
+            0 => search(&app, 1).await.status,
+            1 => app.send(stats()).await.status,
+            _ => app.send(call()).await.status,
+        };
+        assert_eq!(served, StatusCode::OK);
+        assert_used_up(&search(&app, 2).await);
+        assert_used_up(&app.send(stats()).await);
+        let refused = app.send(call()).await.json();
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert!(refused["result"]["content"][0]["text"].as_str().unwrap().contains("free"), "{refused}");
+        assert_eq!(app.engine.searches.lock().unwrap().len() + app.engine.opened.lock().unwrap().len(), 1);
     }
 }
 
-/// Otherwise one cheap request for a made-up name would use up 200.
 #[tokio::test]
-async fn asking_for_a_missing_namespace_is_charged_what_it_read() {
-    let app = tight(Behave::Fail(|| Error::NotFound(SECRET.into())));
-    let (reply, cost) = charged(&app, search(&app, 1)).await;
-    assert_eq!((reply.status, cost), (StatusCode::NOT_FOUND, METERED as i64));
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_search_that_times_out_is_charged_for_the_worst() {
-    let app = tight(Behave::Take(Duration::from_secs(3600)));
-    let (reply, cost) = charged(&app, search(&app, 1)).await;
-    assert_eq!((reply.status, cost), (StatusCode::GATEWAY_TIMEOUT, RESERVE as i64));
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_search_whose_caller_hangs_up_is_charged_for_the_worst() {
-    let app = tight(Behave::Take(Duration::from_secs(5)));
-    app.engine.metered.store(RESERVE + 30, Ordering::SeqCst);
-    let (gone, cost) = charged(&app, tokio::time::timeout(Duration::from_secs(1), search(&app, 1))).await;
-    assert!(gone.is_err());
-    assert_eq!(cost, (RESERVE + 30) as i64);
-}
-
-#[tokio::test]
-async fn a_search_that_panics_is_charged_for_the_worst() {
-    let app = tight(Behave::Panic);
-    let (reply, cost) = charged(&app, search(&app, 1)).await;
-    assert_eq!((reply.status, cost), (StatusCode::INTERNAL_SERVER_ERROR, RESERVE as i64));
+async fn failed_and_abandoned_searches_count_like_any_other() {
+    for behave in [Behave::Fail(|| coldseek_core::Error::Storage("x".into())), Behave::Panic] {
+        let app = tight(behave);
+        assert_eq!(search(&app, 1).await.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_used_up(&search(&app, 2).await);
+    }
+    let app = tight(Behave::Take(Duration::from_millis(100)));
+    assert!(tokio::time::timeout(Duration::from_millis(20), search(&app, 1)).await.is_err());
+    assert_used_up(&search(&app, 2).await);
 }
 
 #[tokio::test]
 async fn requests_that_never_reach_storage_are_free() {
     let app = tight(Behave::Answer);
     for body in [json!({"query": "zzz"}), json!({"query": "q", "k": 0}), json!({"query": " "})] {
-        let (reply, cost) = charged(&app, app.search(body.to_string())).await;
-        assert_eq!((reply.status, cost), (StatusCode::BAD_REQUEST, 0), "{body}");
+        assert_eq!(app.search(body.to_string()).await.status, StatusCode::BAD_REQUEST, "{body}");
     }
+    assert_eq!(search(&app, 1).await.status, StatusCode::OK);
 }
 
-/// What a search costs is known only at the end, so each one holds a share until
-/// then. Without that, any number could start on the last of the budget.
-#[tokio::test(start_paused = true)]
-async fn running_searches_hold_their_share_and_return_the_rest() {
-    let app = app_with(Behave::Take(Duration::from_secs(2)), |config| {
-        config.limits.storage_reads_per_month = 2 * MIN_READS_PER_MONTH;
-    });
-    let (a, b, c) = tokio::join!(search(&app, 1), search(&app, 2), search(&app, 3));
-    assert_eq!([a.status, b.status], [StatusCode::OK; 2]);
-    assert_used_up(&c);
-    assert_eq!(search(&app, 4).await.status, StatusCode::OK);
-}
-
-/// The owner's writes and the health check must work when the demo is used up.
+/// The owner and the health check must get through when the demo is used up.
 #[tokio::test]
-async fn an_empty_budget_stops_nothing_else() {
+async fn an_empty_budget_stops_only_guests() {
     let app = tight(Behave::Answer);
     search(&app, 1).await;
-    let write = app.admin(Method::DELETE, "/v1/ns/arxiv/documents", json!({"ids": ["a"]}).to_string());
-    let (written, cost) = charged(&app, write).await;
-    assert_eq!((written.status, cost), (StatusCode::OK, 0));
+    assert_used_up(&search(&app, 2).await);
+    let owner = json!({"query": "q"}).to_string();
+    assert_eq!(app.admin(Method::POST, "/v1/ns/arxiv/search", owner).await.status, StatusCode::OK);
+    let delete = json!({"ids": ["a"]}).to_string();
+    assert_eq!(app.admin(Method::DELETE, "/v1/ns/arxiv/documents", delete).await.status, StatusCode::OK);
     assert_eq!(app.send(request(Method::GET, "/healthz", "")).await.status, StatusCode::OK);
 }
 
 #[tokio::test]
-async fn metrics_show_what_is_left() {
-    let app = tight(Behave::Answer);
-    let shown = async |name: &str| {
-        let text = app.send(request(Method::GET, "/metrics", "")).await.text;
-        let line = text.lines().find_map(|line| line.strip_prefix(name).map(str::to_owned));
-        line.unwrap_or_else(|| panic!("no {name} in {text}")).trim().parse::<i64>().unwrap()
-    };
-    assert_eq!(shown("coldseek_storage_budget_available ").await, RESERVE as i64);
-    search(&app, 1).await;
-    search(&app, 2).await;
-    assert_eq!(shown("coldseek_storage_budget_available ").await, RESERVE as i64 - i64::from(TRACED));
-    assert_eq!(shown("coldseek_storage_reads_total ").await, METERED as i64);
-    assert_eq!(shown("coldseek_rate_limited_total{limit=\"storage_budget\"} ").await, 1);
+async fn an_unreachable_ledger_is_the_servers_fault() {
+    let app = common::app_storing_usage_in(Arc::new(Flaky { broken: true.into(), ..Flaky::default() }));
+    let reply = search(&app, 1).await;
+    assert_eq!((reply.status, reply.code().as_str()), (StatusCode::SERVICE_UNAVAILABLE, "budget_unknown"));
+    assert!(reply.header("retry-after").is_some());
+    assert!(app.engine.searches.lock().unwrap().is_empty());
 }
 
-#[test]
-fn a_debt_is_paid_off_before_the_next_search() {
-    let start = Instant::now();
-    let full = Allowance::new(8_000_000, start);
-    let burst = full.available(start) as u64;
-    let broke = full.reserve(start).unwrap().settle(burst + 1000, start);
-    assert_eq!(broke.available(start), -1000);
-    let wait = broke.reserve(start).unwrap_err();
-    assert!(broke.reserve(start + wait - Duration::from_millis(1)).is_err());
-    assert_eq!(broke.reserve(start + wait).unwrap().available(start + wait), 0);
-}
-
-/// A caller out for the largest bill, against a host that restarts the server
-/// after 15 minutes without a request and so refills the allowance. Every search
-/// costs the most ever measured, and eight run at once.
-#[test]
-fn no_pattern_of_restarts_gets_more_than_the_monthly_number() {
-    const MONTHLY: u64 = 8_000_000;
-    const DEAREST: u64 = 300;
-    let greedy = |awake: Duration| {
-        let start = Instant::now();
-        let (mut spent, mut now) = (0, start);
-        while now < start + LONGEST_MONTH {
-            let mut allowance = Allowance::new(MONTHLY, now);
-            let asleep = now + awake;
-            loop {
-                let mut running = 0;
-                while let Some(next) = (running < 8).then(|| allowance.reserve(now).ok()).flatten() {
-                    (allowance, running) = (next, running + 1);
-                }
-                for _ in 0..running {
-                    allowance = allowance.settle(DEAREST, now);
-                }
-                spent += running * DEAREST;
-                match allowance.reserve(now) {
-                    Err(wait) if now + wait <= asleep => now += wait,
-                    _ => break,
-                }
-            }
-            now = asleep + 15 * MINUTE;
-        }
-        spent
-    };
-    // Awake for a moment, for a while, and all month.
-    for awake in [Duration::ZERO, MINUTE, 10 * MINUTE, 60 * MINUTE, LONGEST_MONTH] {
-        let spent = greedy(awake);
-        assert!(spent <= MONTHLY + 8 * DEAREST, "{spent} when awake for {awake:?}");
-        assert!(spent > MONTHLY / 2, "the test spends too little to mean anything: {spent} for {awake:?}");
-    }
-}
-
-#[test]
-fn the_monthly_number_is_a_setting() {
-    let parse = |value: &'static str| {
-        Config::parse(move |name| (name == "COLDSEEK_STORAGE_READS_PER_MONTH").then(|| value.to_owned()))
-            .map(|config| config.limits.storage_reads_per_month)
-    };
-    assert_eq!(parse("").unwrap(), 8_000_000);
-    assert_eq!(parse("5000000").unwrap(), 5_000_000);
-    // Less would refuse every search, which looks like a broken server.
-    let too_small = MIN_READS_PER_MONTH - 1;
-    let error = Config::parse(|name| (name == "COLDSEEK_STORAGE_READS_PER_MONTH").then(|| too_small.to_string()));
-    assert!(error.unwrap_err().to_string().contains(&MIN_READS_PER_MONTH.to_string()));
-    assert!(parse("lots").is_err());
-}
-
-/// The real engine over a counting store. If its trace and the meter disagree,
-/// the budget is charging the wrong number.
 #[tokio::test]
-async fn the_trace_and_the_meter_agree_on_the_real_engine() {
-    let reads = Counter::default();
-    let store = Arc::new(MeteredStore::new(Arc::new(InMemory::new()), reads.clone()));
-    let engine = || Engine::new(store.clone(), EngineConfig { dim: 4, ..EngineConfig::default() });
-    let ns = Namespace::new("arxiv").unwrap();
-    let doc = |i: u32| Document {
-        id: format!("doc-{i}"),
-        title: format!("word{i}"),
-        text: "shared words".into(),
-        attrs: Attrs::new(),
-        vector: vec![1.0, i as f32, 0.5, (i % 7) as f32],
+async fn metrics_show_what_is_left() {
+    let app = app_with(Behave::Answer, |config| config.limits.per_month = Usage { reads: 8_000, bytes: 800_000_000 });
+    let shown = async |labels: &str| {
+        let text = app.admin(Method::GET, "/metrics", "").await.text;
+        let name = format!("coldseek_budget_left{{{labels}}} ");
+        text.lines().find_map(|line| line.strip_prefix(&name).map(|n| n.parse::<i64>().unwrap()))
     };
-    engine().bulk_load(&ns, (0..500).map(doc).collect()).await.unwrap();
+    assert_eq!(shown(r#"period="day",unit="reads""#).await, None, "unknown until the ledger has been read");
+    search(&app, 1).await;
+    assert_eq!(shown(r#"period="day",unit="reads""#).await, Some(1_000 - METERED as i64));
+    assert_eq!(shown(r#"period="month",unit="reads""#).await, Some(8_000 - METERED as i64));
+    let bytes: Range<i64> = 99_900_000..100_000_000;
+    assert!(bytes.contains(&shown(r#"period="day",unit="bytes""#).await.unwrap()));
+}
 
-    let engine = engine();
-    for (what, fresh) in [("first", false), ("repeated", false), ("cache bypassed", true)] {
-        let request = SearchRequest {
-            mode: Mode::Hybrid,
-            text: "word42 shared".into(),
-            vector: Some(vec![1.0, 42.0, 0.5, 0.0]),
-            k: 10,
-            filter: None,
-            probes: None,
-            fresh,
-        };
-        let before = reads.get();
-        let reply = engine.search(&ns, request).await.unwrap();
-        assert_eq!(requests(&reply.trace), reads.get() - before, "{what}");
-        assert!(reads.get() - before >= 4, "{what}");
-    }
-    let before = reads.get();
-    engine.stats(&ns).await.unwrap();
-    assert_eq!(reads.get() - before, 4);
+#[test]
+fn the_caps_are_settings() {
+    let parse = |name: &'static str, value: &'static str| {
+        Config::parse(move |asked| (asked == name).then(|| value.to_owned())).map(|config| config.limits.per_month)
+    };
+    let default = Usage { reads: 8_000_000, bytes: 3_000_000_000 };
+    assert_eq!(parse("PORT", "80").unwrap(), default);
+    assert_eq!(parse("COLDSEEK_STORAGE_READS_PER_MONTH", "5000000").unwrap(), Usage { reads: 5_000_000, ..default });
+    assert_eq!(parse("COLDSEEK_BYTES_SENT_PER_MONTH", "1000000").unwrap(), Usage { bytes: 1_000_000, ..default });
+    assert!(parse("COLDSEEK_BYTES_SENT_PER_MONTH", "3 GB").is_err());
 }

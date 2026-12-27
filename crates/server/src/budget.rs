@@ -1,154 +1,327 @@
-//! A limit on what anonymous callers can make object storage cost.
+//! What the server may use of the free plans it lives on, however often it restarts.
 //!
-//! It counts storage reads and not searches, because one search costs anything
-//! from 4 reads, when it repeats another, to about 200. The allowance refills at
-//! a steady rate, the monthly number spread over the month.
+//! Two things are free only up to a point: reads from object storage, and bytes
+//! sent. Both have a monthly cap here, and an eighth of it for one day.
 //!
-//! **Restarts.** The allowance lives in memory, so a restart fills it up again.
-//! The free host stops the server after 15 minutes without a request and starts
-//! it for the next one, which a caller can use to get a full allowance at will.
-//! So a full allowance is less than what those 15 minutes would have earned, and
-//! waiting for a restart never pays. Restarts that nobody has to wait for, such
-//! as deploys and crashes, do add up to one allowance each.
+//! **A ledger in the bucket.** One small object per month holds what has been used.
+//! Before the server uses anything it writes the next portion down there, with a
+//! compare-and-swap, and then spends it from memory. So the caps hold through any
+//! number of restarts and with several servers, and visitors can come all at once:
+//! there is no rate to keep to, only a total.
 //!
-//! **Unknown costs.** What a search costs is known only when it is done. Until
-//! then it holds `RESERVE` reads, which bounds what can be running at once. If it
-//! turns out to cost more, the allowance goes into debt and the next caller waits
-//! for longer.
+//! **Nothing is counted per search.** The store counts every read and the kernel
+//! every byte, for the whole process. A portion is a promise about how far those two
+//! counters may go. Failed, abandoned and concurrent searches, refused requests and
+//! the owner's writes are all in them, once each. A search may start as long as the
+//! counters are below that mark, and what it uses beyond it is added to the ledger
+//! together with the next portion.
+//!
+//! **Restarts.** A clean stop gives back what is left of the portion. A crash loses
+//! it, which wastes some of the cap but never exceeds it.
 
 use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::{Duration, Instant},
+    time::{Duration, SystemTime},
 };
 
+use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveTime, Utc};
+use coldseek_core::Error;
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, UpdateVersion, path::Path};
 use prometheus_client::metrics::counter::Counter;
+use serde::{Deserialize, Serialize};
 
-/// The most expensive searches the limits allow cost up to 196 reads on 100,000
-/// papers in one segment, over 450 queries at various settings.
-pub const RESERVE: u64 = 200;
-const LONGEST_MONTH: Duration = Duration::from_secs(31 * 24 * 60 * 60);
-/// What a full allowance takes to earn. The 5 minutes left of the 15 that a
-/// restart takes are for searches that cost more than `RESERVE` just before it.
-const TIME_TO_FILL: Duration = Duration::from_secs(10 * 60);
-/// With less, a full allowance wouldn't cover a single search.
-pub const MIN_READS_PER_MONTH: u64 = RESERVE * (LONGEST_MONTH.as_secs() / TIME_TO_FILL.as_secs());
+use crate::traffic::Traffic;
 
-/// The arithmetic, without a clock of its own.
-#[derive(Debug, Clone, Copy)]
-pub struct Allowance {
-    /// The time one read takes to earn.
-    interval: Duration,
-    capacity: u64,
-    /// When it will be full again if nothing more is spent. This is the balance.
-    full_at: Instant,
-    /// Held by calls that are still running.
-    reserved: u64,
+/// One bad day can't use up the month.
+const DAYS_TO_USE_IT_UP: u64 = 8;
+/// The first portion after a start is the least, because it is what a crash loses.
+/// Later ones are as large as everything used since the start, so they become rare
+/// under load, and waste is never more than use.
+pub const LEAST_PORTION: Usage = Usage { reads: 500, bytes: 500_000 };
+const LARGEST_PORTION: Usage = Usage { reads: 20_000, bytes: 20_000_000 };
+/// Bytes sent beyond the portion before they are written down unasked. A flood of
+/// refused requests never gets as far as asking.
+const UNRECORDED: u64 = 1_000_000;
+/// Two servers can disagree a few times in a row, but not for long.
+const ATTEMPTS: u32 = 5;
+const LEDGER_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an answer of "no" stands before the ledger is asked again.
+const RECHECK_USED_UP: Duration = Duration::from_secs(60);
+const RECHECK_UNAVAILABLE: Duration = Duration::from_secs(5);
+
+/// Passed in, so that tests can reach the end of a month.
+pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    pub reads: u64,
+    pub bytes: u64,
 }
 
-impl Allowance {
-    pub fn new(reads_per_month: u64, now: Instant) -> Self {
-        let nanos = LONGEST_MONTH.as_nanos() / u128::from(reads_per_month.max(1));
-        let interval = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX).max(1));
-        let capacity = reads_per_month / (LONGEST_MONTH.as_secs() / TIME_TO_FILL.as_secs());
-        Self { interval, capacity, full_at: now, reserved: 0 }
+impl Usage {
+    fn each(self, other: Self, f: impl Fn(u64, u64) -> u64) -> Self {
+        Self { reads: f(self.reads, other.reads), bytes: f(self.bytes, other.bytes) }
+    }
+    fn plus(self, other: Self) -> Self {
+        self.each(other, u64::saturating_add)
+    }
+    fn minus(self, other: Self) -> Self {
+        self.each(other, u64::saturating_sub)
+    }
+    fn is_below(self, mark: Self) -> bool {
+        self.reads < mark.reads && self.bytes < mark.bytes
+    }
+}
+
+/// What this process has used so far, for whatever reason.
+#[derive(Clone)]
+pub struct Meters {
+    pub reads: Counter,
+    pub traffic: Arc<Traffic>,
+}
+
+impl Meters {
+    fn now(&self) -> Usage {
+        let reads = self.reads.get();
+        Usage { reads, bytes: self.traffic.sent(reads) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Period {
+    Day,
+    Month,
+}
+
+/// Why an anonymous caller can't be served now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    UsedUp {
+        period: Period,
+        wait: Duration,
+    },
+    /// The ledger can't be read or written, so nobody knows what is left.
+    Unavailable {
+        wait: Duration,
+    },
+}
+
+/// One month, as stored. Holds numbers only, nothing about any visitor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ledger {
+    pub month: Usage,
+    pub day: String,
+    pub today: Usage,
+}
+
+impl Ledger {
+    pub fn path(day: NaiveDate) -> Path {
+        Path::from(format!("usage/{}.json", day.format("%Y-%m")))
     }
 
-    /// Below 0 while in debt.
-    pub fn available(&self, now: Instant) -> i64 {
-        let owed = self.full_at.saturating_duration_since(now).as_nanos().div_ceil(self.interval.as_nanos());
-        signed(self.capacity).saturating_sub(signed(owed)).saturating_sub(signed(self.reserved))
+    fn opened_on(self, day: NaiveDate) -> Self {
+        let day = day.to_string();
+        if self.day == day { self } else { Self { month: self.month, day, today: Usage::default() } }
     }
 
-    /// Holds `RESERVE` reads for a call, or says how long they take to earn.
-    pub fn reserve(self, now: Instant) -> Result<Self, Duration> {
-        let missing = signed(RESERVE).saturating_sub(self.available(now));
-        match u64::try_from(missing) {
-            Ok(missing) if missing > 0 => Err(self.time_to_earn(missing)),
-            _ => Ok(Self { reserved: self.reserved + RESERVE, ..self }),
+    /// Moves the counters' mark from `from` to `to`. That can be back, to return
+    /// what was written down but not used.
+    fn moved(self, from: Usage, to: Usage) -> Self {
+        let shift = |total: Usage| total.plus(to).minus(from);
+        Self { month: shift(self.month), today: shift(self.today), ..self }
+    }
+}
+
+#[derive(Default)]
+struct Portion {
+    day: Option<NaiveDate>,
+    /// How far the counters may go. Everything up to here is in the ledger.
+    mark: Usage,
+    ledger: Ledger,
+    refused: Option<(Reason, SystemTime)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Reason {
+    UsedUp(Period),
+    Unavailable,
+}
+
+pub struct Budget {
+    month: Usage,
+    meters: Meters,
+    clock: Clock,
+    portion: Mutex<Portion>,
+    /// Held while the ledger is written, so that callers don't all do it at once.
+    writing: tokio::sync::Mutex<()>,
+}
+
+impl Budget {
+    pub fn new(month: Usage, meters: Meters, clock: Clock) -> Self {
+        Self { month, meters, clock, portion: Mutex::default(), writing: tokio::sync::Mutex::default() }
+    }
+
+    /// Whether an anonymous caller may be served. Usually answers from memory.
+    pub async fn admit(&self, store: &dyn ObjectStore) -> Result<(), Refusal> {
+        if let Some(answer) = self.known_answer() {
+            return answer;
+        }
+        let _writing = self.writing.lock().await;
+        // Whoever had the lock before may have written it for us.
+        if let Some(answer) = self.known_answer() {
+            return answer;
+        }
+        let used = self.meters.now();
+        let portion = used.each(LEAST_PORTION, u64::max).each(LARGEST_PORTION, u64::min);
+        self.write(store, portion).await;
+        self.known_answer().unwrap_or(Err(Refusal::Unavailable { wait: RECHECK_UNAVAILABLE }))
+    }
+
+    /// Writes down what was used beyond the last portion, if that has become much.
+    pub async fn catch_up(&self, store: &dyn ObjectStore) {
+        let mark = self.portion().mark;
+        if self.meters.now().bytes.saturating_sub(mark.bytes) >= UNRECORDED {
+            let _ = self.admit(store).await;
         }
     }
 
-    /// Ends a call: gives back what it held and charges what it used.
-    pub fn settle(self, reads: u64, now: Instant) -> Self {
-        let full_at = self.full_at.max(now) + self.time_to_earn(reads);
-        Self { full_at, reserved: self.reserved.saturating_sub(RESERVE), ..self }
+    /// Returns what is left of the portion. For a clean stop.
+    pub async fn give_back(&self, store: &dyn ObjectStore) {
+        let _writing = self.writing.lock().await;
+        self.write(store, Usage::default()).await;
     }
 
-    fn time_to_earn(&self, reads: u64) -> Duration {
-        self.interval.saturating_mul(u32::try_from(reads).unwrap_or(u32::MAX))
+    /// What is left of each cap, once the ledger has been read.
+    pub fn left(&self) -> Option<[(Period, Usage); 2]> {
+        let used = self.meters.now();
+        let portion = self.portion();
+        portion.day?;
+        // Used, and not only written down.
+        let left = |cap: Usage, written: Usage| cap.plus(portion.mark).minus(written.plus(used));
+        let Ledger { month, today, .. } = &portion.ledger;
+        Some([(Period::Day, left(self.day(), *today)), (Period::Month, left(self.month, *month))])
+    }
+
+    fn day(&self) -> Usage {
+        self.month.each(Usage::default(), |month, _| month / DAYS_TO_USE_IT_UP)
+    }
+
+    fn portion(&self) -> MutexGuard<'_, Portion> {
+        self.portion.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `None` if the ledger has to be asked.
+    fn known_answer(&self) -> Option<Result<(), Refusal>> {
+        let now = (self.clock)();
+        let portion = self.portion();
+        if let Some((reason, until)) = portion.refused
+            && now < until
+        {
+            return Some(Err(reason.refusal(now, until)));
+        }
+        let has_some = portion.day == Some(date(now)) && self.meters.now().is_below(portion.mark);
+        has_some.then_some(Ok(()))
+    }
+
+    /// Writes down everything used so far and `portion` more, as far as the caps
+    /// allow. What it finds out is left for `known_answer`.
+    async fn write(&self, store: &dyn ObjectStore, portion: Usage) {
+        let moving = self.move_mark(store, portion);
+        let moved = tokio::time::timeout(LEDGER_TIMEOUT, moving).await;
+        let reason = match moved.unwrap_or_else(|_| Err(Error::Storage("the ledger took too long".into()))) {
+            Ok(None) => return,
+            Ok(Some(period)) => Reason::UsedUp(period),
+            Err(error) => {
+                tracing::error!(%error, "the ledger of the budget is out of reach");
+                Reason::Unavailable
+            }
+        };
+        self.portion().refused = Some((reason, (self.clock)() + reason.recheck_after()));
+    }
+
+    /// Returns the period whose cap is reached, if one is.
+    ///
+    /// If a write fails, or its outcome is unknown, the portion is not used. At
+    /// worst the ledger then holds more than was used, never less.
+    async fn move_mark(&self, store: &dyn ObjectStore, portion: Usage) -> Result<Option<Period>, Error> {
+        let day = date((self.clock)());
+        let used = self.meters.now();
+        let (last_day, mark) = {
+            let portion = self.portion();
+            (portion.day, portion.mark)
+        };
+        // Yesterday's portion ends with yesterday. What was used beyond it is today's.
+        let from = if last_day == Some(day) { mark } else { mark.each(used, u64::min) };
+        for _ in 0..ATTEMPTS {
+            let (ledger, version) = read(store, day).await?;
+            let left = |cap: Usage, written: Usage| from.plus(cap.minus(written));
+            let (today, month) = (left(self.day(), ledger.today), left(self.month, ledger.month));
+            // At least what is used already. That can't be undone.
+            let to = used.plus(portion).each(today, u64::min).each(month, u64::min).each(used, u64::max);
+            let next = ledger.clone().moved(from, to);
+            if next != ledger && !replace(store, day, &next, version).await? {
+                continue;
+            }
+            *self.portion() = Portion { day: Some(day), mark: to, ledger: next, refused: None };
+            let reached = if used.is_below(month) { Period::Day } else { Period::Month };
+            return Ok((!used.is_below(to)).then_some(reached));
+        }
+        Err(Error::Conflict("the ledger kept changing".into()))
     }
 }
 
-fn signed(reads: impl TryInto<i64>) -> i64 {
-    reads.try_into().unwrap_or(i64::MAX)
-}
-
-/// The allowance that all callers share.
-pub struct StorageBudget {
-    allowance: Mutex<Allowance>,
-    /// Every read this process makes, for whatever reason.
-    meter: Counter,
-}
-
-impl StorageBudget {
-    pub fn new(reads_per_month: u64, meter: Counter) -> Self {
-        Self { allowance: Mutex::new(Allowance::new(reads_per_month, Instant::now())), meter }
+impl Reason {
+    fn recheck_after(self) -> Duration {
+        match self {
+            Self::UsedUp(_) => RECHECK_USED_UP,
+            Self::Unavailable => RECHECK_UNAVAILABLE,
+        }
     }
 
-    /// Must come before the call it is for, and be settled after it.
-    pub fn reserve(self: &Arc<Self>) -> Result<Reservation, Duration> {
-        let mut allowance = self.lock();
-        *allowance = allowance.reserve(Instant::now())?;
-        Ok(Reservation { budget: Arc::clone(self), metered_before: self.meter.get(), cost: None })
-    }
-
-    pub fn available(&self) -> i64 {
-        self.lock().available(Instant::now())
-    }
-
-    fn settle(&self, reads: u64) {
-        let mut allowance = self.lock();
-        *allowance = allowance.settle(reads, Instant::now());
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Allowance> {
-        self.allowance.lock().unwrap_or_else(PoisonError::into_inner)
+    fn refusal(self, now: SystemTime, until: SystemTime) -> Refusal {
+        match self {
+            Self::UsedUp(period) => Refusal::UsedUp { period, wait: rest_of(period, now) },
+            Self::Unavailable => Refusal::Unavailable { wait: until.duration_since(now).unwrap_or_default() },
+        }
     }
 }
 
-/// Reads held for one call.
-///
-/// If it is dropped without being settled, the call failed, timed out, panicked
-/// or lost its caller. Nobody knows then what it cost, and reads it started may
-/// still be running, so it is charged everything it held, or more if the meter
-/// saw more.
-#[must_use]
-pub struct Reservation {
-    budget: Arc<StorageBudget>,
-    metered_before: u64,
-    cost: Option<u64>,
+fn date(time: SystemTime) -> NaiveDate {
+    DateTime::<Utc>::from(time).date_naive()
 }
 
-impl Reservation {
-    /// For a call that reports what it read.
-    pub fn settle(mut self, reads: u64) {
-        self.cost = Some(reads);
-    }
-
-    /// For a call that is over but doesn't report what it read. The meter can't
-    /// tell calls apart, so this includes what others read meanwhile: sometimes
-    /// too much, never too little.
-    pub fn settle_by_meter(mut self) {
-        self.cost = Some(self.metered());
-    }
-
-    fn metered(&self) -> u64 {
-        self.budget.meter.get().saturating_sub(self.metered_before)
-    }
+fn rest_of(period: Period, now: SystemTime) -> Duration {
+    let today = date(now);
+    let next = match period {
+        Period::Day => today.checked_add_days(Days::new(1)),
+        Period::Month => today.with_day(1).and_then(|first| first.checked_add_months(Months::new(1))),
+    };
+    let next = next.unwrap_or(today).and_time(NaiveTime::MIN).and_utc();
+    SystemTime::from(next).duration_since(now).unwrap_or_default()
 }
 
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        self.budget.settle(self.cost.unwrap_or_else(|| self.metered().max(RESERVE)));
+type Version = Option<UpdateVersion>;
+
+/// The ledger of the month, or an empty one if there is none yet.
+async fn read(store: &dyn ObjectStore, day: NaiveDate) -> Result<(Ledger, Version), Error> {
+    let found = match store.get(&Ledger::path(day)).await {
+        Ok(found) => found,
+        Err(object_store::Error::NotFound { .. }) => return Ok((Ledger::default().opened_on(day), None)),
+        Err(error) => return Err(Error::storage(error)),
+    };
+    let version = UpdateVersion { e_tag: found.meta.e_tag.clone(), version: found.meta.version.clone() };
+    let bytes = found.bytes().await.map_err(Error::storage)?;
+    let ledger: Ledger = serde_json::from_slice(&bytes).map_err(|e| Error::corrupt(format!("the ledger: {e}")))?;
+    Ok((ledger.opened_on(day), Some(version)))
+}
+
+/// `false` if another server was faster.
+async fn replace(store: &dyn ObjectStore, day: NaiveDate, ledger: &Ledger, old: Version) -> Result<bool, Error> {
+    let text = serde_json::to_vec(ledger).map_err(Error::storage)?;
+    let mode = old.map_or(PutMode::Create, PutMode::Update);
+    match store.put_opts(&Ledger::path(day), text.into(), mode.into()).await {
+        Ok(_) => Ok(true),
+        Err(object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. }) => Ok(false),
+        Err(error) => Err(Error::storage(error)),
     }
 }

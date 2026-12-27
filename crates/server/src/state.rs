@@ -1,17 +1,19 @@
 //! What every handler shares.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::SystemTime};
 
 use coldseek_core::{Result, keys::Namespace, service::SearchService};
 use coldseek_embed::Embedder;
+use object_store::ObjectStore;
 use tokio::sync::{Semaphore, SetOnce};
 
 use crate::{
     auth::AdminToken,
-    budget::StorageBudget,
+    budget::{Budget, Clock, Meters},
     config::{Config, Limits},
     metrics::Metrics,
     rate_limit::RateLimiter,
+    traffic::Traffic,
 };
 
 /// The part of `Embedder` the server uses, so tests don't need a model on disk.
@@ -33,6 +35,8 @@ impl TextEmbedder for Embedder {
 pub struct Backend {
     pub service: Arc<dyn SearchService>,
     pub embedder: Arc<dyn TextEmbedder>,
+    /// Where the budget keeps its ledger.
+    pub usage: Arc<dyn ObjectStore>,
 }
 
 #[derive(Clone)]
@@ -43,10 +47,11 @@ struct Shared {
     /// on a tenth of a CPU and the first visitor is already waiting.
     backend: SetOnce<Backend>,
     admin_token: Option<AdminToken>,
-    mcp_namespace: Namespace,
+    shown_namespace: Namespace,
     limits: Limits,
     limiter: RateLimiter,
-    budget: Arc<StorageBudget>,
+    budget: Budget,
+    traffic: Arc<Traffic>,
     search_slots: Arc<Semaphore>,
     write_slots: Arc<Semaphore>,
     metrics: Metrics,
@@ -54,16 +59,22 @@ struct Shared {
 
 impl AppState {
     pub fn new(config: &Config) -> Self {
+        Self::with(config, Arc::new(Traffic::new()), Arc::new(SystemTime::now))
+    }
+
+    pub fn with(config: &Config, traffic: Arc<Traffic>, clock: Clock) -> Self {
         let limits = config.limits.clone();
         let metrics = Metrics::new();
+        let meters = Meters { reads: metrics.storage_reads().clone(), traffic: traffic.clone() };
         Self(Arc::new(Shared {
             backend: SetOnce::new(),
             admin_token: config.admin_token.clone(),
-            mcp_namespace: config.mcp_namespace.clone(),
+            shown_namespace: config.shown_namespace.clone(),
             limiter: RateLimiter::new(limits.rates.clone(), limits.tracked_clients),
             search_slots: Arc::new(Semaphore::new(limits.concurrent_searches)),
             write_slots: Arc::new(Semaphore::new(limits.concurrent_writes)),
-            budget: Arc::new(StorageBudget::new(limits.storage_reads_per_month, metrics.storage_reads().clone())),
+            budget: Budget::new(limits.per_month, meters, clock),
+            traffic,
             metrics,
             limits,
         }))
@@ -85,8 +96,8 @@ impl AppState {
     pub fn admin_token(&self) -> Option<&AdminToken> {
         self.0.admin_token.as_ref()
     }
-    pub fn mcp_namespace(&self) -> &Namespace {
-        &self.0.mcp_namespace
+    pub fn shown_namespace(&self) -> &Namespace {
+        &self.0.shown_namespace
     }
     pub fn limits(&self) -> &Limits {
         &self.0.limits
@@ -94,8 +105,11 @@ impl AppState {
     pub fn limiter(&self) -> &RateLimiter {
         &self.0.limiter
     }
-    pub fn budget(&self) -> &Arc<StorageBudget> {
+    pub fn budget(&self) -> &Budget {
         &self.0.budget
+    }
+    pub fn traffic(&self) -> &Traffic {
+        &self.0.traffic
     }
     pub fn search_slots(&self) -> &Arc<Semaphore> {
         &self.0.search_slots

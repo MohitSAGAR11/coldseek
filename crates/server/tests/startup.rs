@@ -7,21 +7,13 @@ use std::time::{Duration, Instant};
 use axum::http::{Method, StatusCode};
 use coldseek_core::Error;
 use coldseek_server::{
-    budget::{MIN_READS_PER_MONTH, RESERVE},
-    startup::{open_namespace, runtime},
+    budget::Ledger,
+    startup::{close_books, open_namespace, runtime},
 };
-use common::{App, Behave, METERED, SECRET, app_with, request};
+use common::{App, Behave, METERED, SECRET, app, app_with, request, starting_app};
+use futures::StreamExt;
+use object_store::ObjectStoreExt;
 use serde_json::json;
-
-fn tight(behave: Behave) -> App {
-    app_with(behave, |config| config.limits.storage_reads_per_month = MIN_READS_PER_MONTH)
-}
-
-async fn cost_of_opening(app: &App) -> i64 {
-    let before = app.state.budget().available();
-    open_namespace(&app.state).await;
-    before - app.state.budget().available()
-}
 
 /// Scoring a search holds its thread. Tokio alone would start one thread for a
 /// tenth of a CPU, and everything else would wait for the search.
@@ -50,28 +42,47 @@ fn a_health_check_is_answered_while_searches_compute() {
     assert!(answered_after < COMPUTING / 4, "{answered_after:?}");
 }
 
+async fn used(app: &App) -> u64 {
+    app.state.metrics().storage_reads().get()
+}
+
 #[tokio::test]
 async fn the_namespace_is_opened_before_anyone_asks_and_paid_for() {
-    let app = tight(Behave::Answer);
-    assert_eq!(cost_of_opening(&app).await, METERED as i64);
+    let app = app();
+    open_namespace(&app.state).await;
+    assert_eq!(used(&app).await, METERED);
     assert_eq!(app.engine.opened.lock().unwrap().iter().map(|ns| ns.as_str()).collect::<Vec<_>>(), ["arxiv"]);
+    let [(_, day), _] = app.state.budget().left().unwrap();
+    assert_eq!(day.reads, 1_000_000 - METERED);
 }
 
 #[tokio::test]
 async fn a_namespace_that_cannot_be_opened_does_not_stop_the_server() {
-    let cases: [(fn() -> Error, u64); 2] =
-        [(|| Error::NotFound(SECRET.into()), METERED), (|| Error::Storage(SECRET.into()), RESERVE)];
-    for (error, cost) in cases {
-        let app = tight(Behave::Fail(error));
-        assert_eq!(cost_of_opening(&app).await, cost as i64);
+    let errors: [fn() -> Error; 2] = [|| Error::NotFound(SECRET.into()), || Error::Storage(SECRET.into())];
+    for error in errors {
+        let app = app_with(Behave::Fail(error), |_| {});
+        open_namespace(&app.state).await;
         assert_eq!(app.send(request(Method::GET, "/healthz", "")).await.status, StatusCode::OK);
     }
 }
 
 #[tokio::test]
 async fn nothing_is_opened_on_an_empty_budget() {
-    let app = tight(Behave::Answer);
-    app.search(json!({"query": "q", "mode": "text"}).to_string()).await;
-    assert_eq!(cost_of_opening(&app).await, 0);
+    let app = app_with(Behave::Answer, |config| config.limits.per_month.reads = 0);
+    open_namespace(&app.state).await;
     assert!(app.engine.opened.lock().unwrap().is_empty());
+}
+
+/// What a clean stop gives back is there for the next server.
+#[tokio::test]
+async fn stopping_returns_the_rest_of_the_portion() {
+    let app = app();
+    open_namespace(&app.state).await;
+    close_books(&app.state).await;
+    let listed: Vec<_> = app.usage.list(None).map(|object| object.unwrap().location).collect().await;
+    let ledger = app.usage.get(&listed[0]).await.unwrap().bytes().await.unwrap();
+    let ledger: Ledger = serde_json::from_slice(&ledger).unwrap();
+    assert_eq!((listed.len(), ledger.month.reads), (1, METERED));
+    // Before the model is loaded there is nothing to return, and nothing to wait for.
+    close_books(&starting_app(Behave::Answer, |_| {}).state).await;
 }
