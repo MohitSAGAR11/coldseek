@@ -1,8 +1,9 @@
 // A page server and a stand-in for the API, on two ports like in production.
 // The papers are real arXiv metadata, but every number in a trace is made up.
 //
-// The query text picks the behaviour: "none", "limited", "broken", "crash",
-// "invalid", "slow", "hostile", anything else succeeds.
+// The query text picks the behaviour: "none", "limited", "spent", "missing",
+// "busy", "broken", "crash", "invalid", "slow", "new" (not in the cache),
+// "hostile", anything else succeeds.
 
 import { readFile } from "node:fs/promises";
 import http from "node:http";
@@ -21,21 +22,21 @@ const read = (trip, stage, file, start_us, took_us, requests, bytes, cache_hits)
 function trace(fresh) {
   const reads = fresh
     ? [
-        read(1, "freshness", "manifest", 60, 21_300, 3, 0, 0),
-        read(1, "codes", "vectors", 400, 31_200, 32, 1_310_000, 0),
+        read(1, "freshness", "manifest", 60, 41_300, 4, 0, 0),
+        read(1, "codes", "vectors", 400, 31_200, 12, 2_310_000, 0),
         read(1, "postings", "text", 450, 24_800, 5, 212_000, 0),
-        read(2, "rerank", "vectors", 34_100, 22_400, 18, 51_200, 0),
-        read(3, "docs", "docs", 58_300, 19_100, 10, 24_600, 0),
+        read(2, "rerank", "vectors", 34_100, 22_400, 18, 451_200, 0),
+        read(3, "docs", "docs", 58_300, 19_100, 8, 324_600, 0),
       ]
     : [
-        read(1, "freshness", "manifest", 60, 18_900, 3, 0, 0),
+        read(1, "freshness", "manifest", 60, 38_900, 4, 0, 0),
         read(1, "codes", "vectors", 400, 900, 0, 0, 32),
         read(1, "postings", "text", 450, 300, 0, 0, 5),
-        read(2, "rerank", "vectors", 2_100, 17_300, 6, 17_000, 12),
-        read(3, "docs", "docs", 20_100, 200, 0, 0, 10),
+        read(2, "rerank", "vectors", 2_100, 1_300, 0, 0, 120),
+        read(3, "docs", "docs", 4_100, 200, 0, 0, 10),
       ];
   return {
-    total_us: fresh ? 78_600 : 20_900,
+    total_us: fresh ? 78_600 : 39_400,
     round_trips: fresh ? 3 : 2,
     bytes_fetched: reads.reduce((sum, r) => sum + r.bytes, 0),
     reads,
@@ -65,9 +66,13 @@ function answer({ query, fresh }) {
   switch (query) {
     case "none": return [200, { ...found, hits: [] }];
     case "limited": return [429, error("rate_limited", "slow down"), { "retry-after": "12" }];
+    case "spent": return [429, error("budget_used_up", "used up"), { "retry-after": "130" }];
+    case "missing": return [404, error("not_found", "no such namespace")];
+    case "busy": return [503, error("overloaded", "busy"), { "retry-after": "1" }];
     case "broken": return [200, { hits: [{ id: 5 }] }];
     case "crash": return [500, error("internal", "internal error")];
     case "invalid": return [400, error("invalid_input", "query is not <b>valid</b>")];
+    case "new": return [200, { ...found, trace: trace(true) }];
     case "hostile": return [200, { ...found, hits: HOSTILE }];
     default: return [200, found];
   }
@@ -76,9 +81,13 @@ function answer({ query, fresh }) {
 const listen = (server) => new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server.address().port)));
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** `awake` and `recorded` can be changed while running. `searches` collects request bodies. */
-export async function startMock({ awake = true, recorded = false } = {}) {
-  const state = { awake, recorded, searches: [], close: null, url: null };
+/**
+ * `awake` and `recorded` can be changed while running. A sleeping server refuses
+ * connections, or keeps them open until it is up if `holds` is set.
+ * `searches` collects request bodies, `pings` counts health checks.
+ */
+export async function startMock({ awake = true, recorded = false, holds = false } = {}) {
+  const state = { awake, recorded, searches: [], pings: 0, unknown: [], close: null, url: null };
 
   const api = http.createServer(async (request, response) => {
     const send = (status, body, headers = {}) => {
@@ -87,10 +96,13 @@ export async function startMock({ awake = true, recorded = false } = {}) {
       response.end(body === null ? "" : JSON.stringify(body));
     };
     if (request.method === "OPTIONS") return send(204, null);
+    if (request.url === "/healthz") state.pings += 1;
+    while (!state.awake && holds && !request.socket.destroyed) await pause(50);
     if (!state.awake) return request.socket.destroy();
     if (request.url === "/healthz") return send(200, { status: "ok" });
-    if (request.url === "/v1/ns/arxiv/stats") {
-      return send(200, { namespace: "arxiv", documents: 11, segments: 1, wal_entries: 0, epoch: 1, dim: 256 });
+    if (request.url !== "/v1/ns/arxiv/search") {
+      state.unknown.push(request.url);
+      return send(404, { error: { code: "not_found", message: "no such route" } });
     }
     let text = "";
     for await (const chunk of request) text += chunk;
@@ -111,7 +123,7 @@ export async function startMock({ awake = true, recorded = false } = {}) {
     }
     if (path === "/coldseek/recorded.json" && state.recorded) {
       const runs = [true, false].map((fresh) => ({ fresh, client_ms: fresh ? 131 : 64, response: { hits: hits(), trace: trace(fresh), embed_us: 340 } }));
-      const file = recording({ request: { query: "graph colouring", mode: "hybrid", filter: null }, runs });
+      const file = recording({ request: { query: "approximate nearest neighbor search", mode: "hybrid", filter: null }, runs });
       return send(200, "application/json", state.recorded === "damaged" ? "{" : JSON.stringify(file));
     }
     if (!path.startsWith("/coldseek/") || path.startsWith("/coldseek/test/")) return send(404, "text/plain", "not found");

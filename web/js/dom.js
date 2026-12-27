@@ -14,6 +14,11 @@ export function el(tag, props = {}, ...children) {
   return node;
 }
 
+/** Before a focused button goes away. Otherwise the keyboard would start over at the top of the page. */
+export function handOverFocus(node) {
+  if (node.contains(document.activeElement)) byId("papers").focus({ preventScroll: true });
+}
+
 /** Shows text in an element that is hidden while it has none. */
 export function setMessage(node, text) {
   node.textContent = text ?? "";

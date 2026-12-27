@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Coldseek: search arXiv from object storage</title>
-  <meta name="description" content="Search arXiv papers and see what each query read from object storage.">
+  <title>Coldseek: search computer science papers from object storage</title>
+  <meta name="description" content="A search engine for 1.1 million computer science papers that keeps all its data in object storage. See what each search had to read.">
   <meta name="color-scheme" content="light dark">
   <!-- The API can be on any HTTPS host, or on this machine during development. -->
   <meta http-equiv="Content-Security-Policy"
@@ -15,14 +15,26 @@
 </head>
 <body>
   <header class="top">
-    <h1>Coldseek</h1>
-    <p>Search arXiv papers and see what each query read from storage. All data lives in object storage, and the
-      server only keeps a cache, so it can be thrown away at any time.</p>
+    <div class="title">
+      <h1>Coldseek</h1>
+      <a href="https://github.com/MohitSAGAR11/coldseek">Source code on GitHub</a>
+    </div>
+    <p class="lead">Search 1.1 million computer science papers from arXiv.</p>
+    <p>Most search engines keep their data on the server's own disks. Coldseek keeps all of it in object storage, the
+      kind of cloud storage made for files and backups, so a server can be killed at any moment and nothing is lost.
+      The timeline shows which storage requests each search needed.</p>
   </header>
 
   <main>
+    <!-- Above the form, because on a phone everything below it is off the first screen. -->
+    <div class="notice" id="notice" hidden>
+      <p role="status" id="notice-text"></p>
+      <span id="notice-clock" aria-hidden="true"></span>
+      <span id="notice-actions"></span>
+    </div>
+
     <form id="search" role="search" novalidate>
-      <label class="label" for="query">Search <span id="paper-count"></span> papers</label>
+      <label class="label" for="query">What are you looking for?</label>
       <div class="query">
         <input id="query" name="query" type="search" autocomplete="off" spellcheck="false" enterkeyhint="search"
                maxlength="500" aria-describedby="query-error">
@@ -62,29 +74,29 @@
       <p class="error" id="years-error" hidden></p>
     </form>
 
-    <div class="notice" id="notice" hidden>
-      <p role="status" id="notice-text"></p>
-      <span id="notice-clock" aria-hidden="true"></span>
-      <button type="button" id="notice-action" hidden></button>
+    <div class="recorded" id="recorded" hidden>
+      <p id="recorded-text"></p>
+      <button type="button" id="recorded-run">Run it live</button>
     </div>
-    <p class="recorded" id="recorded" hidden></p>
 
     <div class="columns" id="output">
-      <section id="papers" aria-labelledby="papers-title">
+      <section id="papers" aria-labelledby="papers-title" tabindex="-1">
         <h2 id="papers-title">Papers</h2>
         <p class="summary" id="summary" role="status"></p>
-        <p class="jump" id="jump" hidden><a href="#trace">See the storage reads</a></p>
+        <p class="jump" id="jump" hidden><a href="#trace">See what this search read</a></p>
         <ol id="hits"></ol>
       </section>
 
       <section id="trace" aria-labelledby="trace-title" tabindex="-1">
-        <div class="trace-head">
-          <h2 id="trace-title">Storage reads</h2>
-          <button type="button" id="cold" aria-describedby="cold-help">Run cold</button>
-        </div>
-        <p class="help" id="cold-help">A cold run skips the cache, so every read goes to object storage.</p>
+        <h2 id="trace-title">What this search read</h2>
+        <p class="help">Each bar is one read, placed by when it started and how long it took. Reads in the same round
+          trip run at the same time. The next round trip needs their results, so it has to wait.</p>
         <div id="trace-body">
-          <p class="empty">After a search, every read it made is listed here, grouped by round trip.</p>
+          <p class="empty">The timeline appears here after a search.</p>
+        </div>
+        <div class="rerun" id="rerun" hidden>
+          <button type="button" id="cold" aria-describedby="cold-help">Run without the cache</button>
+          <p class="help" id="cold-help">Repeats the search and reads everything from object storage, even what the server already has.</p>
         </div>
       </section>
     </div>
@@ -93,7 +105,6 @@
   <footer>
     <p>Paper metadata from arXiv (CC0). Thank you to arXiv for use of its open access interoperability. arXiv has not
       reviewed or endorsed this project.</p>
-    <p><a href="https://github.com/MohitSAGAR11/coldseek">Source code</a></p>
   </footer>
 </body>
 </html>
