@@ -20,6 +20,7 @@ search out of that.
 - **Writes** go to a log in object storage. They are acknowledged once stored, and can
   be found by the next search.
 - **Searches** take at most three rounds of storage requests once an index is open.
+  A search that finds a new write starts again on the newer version, so it can take more.
 - **Compaction** turns the log into immutable index files and publishes them with one
   atomic swap. Several servers may do it at once.
 
