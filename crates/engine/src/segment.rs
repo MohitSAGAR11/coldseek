@@ -71,35 +71,36 @@ pub fn build(mut docs: Vec<Document>, dim: usize, keep_raw: bool) -> Result<Buil
     Ok(BuiltSegment { rows, vectors: built.file, text, filters, docs, raw })
 }
 
-/// Uploads every file under `id`, which must be fresh and random. Nothing can see the segment until
-/// a manifest names it, so a failure here leaves only unreferenced objects.
+/// Uploads every file under `id`, which must be fresh and random. Nothing can see
+/// the segment until a manifest names it.
+///
+/// Records each key in `uploaded` before storing it, and returns only when no
+/// upload is running any more, so after a failure the caller can delete them all.
 pub async fn upload(
     store: &Arc<dyn ObjectStore>,
     ns: &Namespace,
     id: u128,
     built: BuiltSegment,
+    uploaded: &mut Vec<String>,
 ) -> Result<SegmentMeta> {
     let id = format!("{id:032x}");
-    let put = |name: &str, file: BuiltFile| {
+    let mut put = |name: &str, file: BuiltFile| {
         let key = ns.segment_file(&id, name);
+        uploaded.push(key.clone());
         async move {
             let meta = FileRef { key: key.clone(), len: file.bytes.len() as u64, hot_len: file.hot_len };
             objects::put(store, &key, file.bytes).await.map(|()| meta)
         }
     };
-    let raw = async {
-        match built.raw {
-            Some(f) => put("raw", f).await.map(Some),
-            None => Ok(None),
-        }
-    };
-    let (vectors, text, filters, docs, raw) = futures::try_join!(
+    let raw = futures::future::OptionFuture::from(built.raw.map(|f| put("raw", f)));
+    let (vectors, text, filters, docs, raw) = futures::join!(
         put("vectors", built.vectors),
         put("text", built.text),
         put("filters", built.filters),
         put("docs", built.docs),
         raw,
-    )?;
+    );
+    let (vectors, text, filters, docs, raw) = (vectors?, text?, filters?, docs?, raw.transpose()?);
     Ok(SegmentMeta { id, rows: built.rows, vectors, text, filters, docs, raw, tombstones: None })
 }
 

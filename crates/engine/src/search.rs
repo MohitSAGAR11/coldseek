@@ -28,8 +28,9 @@ use roaring::RoaringBitmap;
 use crate::{
     EngineConfig,
     docstore::StoredDoc,
-    namespace::{NamespaceState, replaced},
+    namespace::NamespaceState,
     snapshot::{LiveSegment, Snapshot},
+    tail_text::TailText,
 };
 
 /// Candidates each ranking contributes to a hybrid result.
@@ -49,7 +50,7 @@ struct Found {
     wal_docs: u64,
 }
 
-pub async fn search(state: &NamespaceState, req: SearchRequest) -> Result<SearchResponse> {
+pub async fn search(state: &Arc<NamespaceState>, req: SearchRequest) -> Result<SearchResponse> {
     req.validate()?;
     let arrived = state.ticket();
     let started = Instant::now();
@@ -59,16 +60,16 @@ pub async fn search(state: &NamespaceState, req: SearchRequest) -> Result<Search
     let (found, before, beside) = match state.cached() {
         None => {
             let latest = state.refresh(arrived, &reader).await?;
-            (run(&latest.snapshot, &req, &reader, &state.cfg, OPEN_TRIPS).await?, (OPEN_TRIPS, latest.steps), 0)
+            (run(state, &latest.snapshot, &req, &reader, OPEN_TRIPS).await?, (OPEN_TRIPS, latest.steps), 0)
         }
         Some(known) => {
-            let speculative = run(&known, &req, &reader, &state.cfg, 0);
+            let speculative = run(state, &known, &req, &reader, 0);
             let (speculative, latest) = futures::join!(speculative, state.refresh(arrived, &reader));
             let latest = latest?;
             if Arc::ptr_eq(&known, &latest.snapshot) {
                 (speculative?, (0, 0), latest.steps)
             } else {
-                (run(&latest.snapshot, &req, &reader, &state.cfg, TRIPS).await?, (TRIPS, latest.steps), 0)
+                (run(state, &latest.snapshot, &req, &reader, TRIPS).await?, (TRIPS, latest.steps), 0)
             }
         }
     };
@@ -93,10 +94,23 @@ fn own_trips(reads: &[StorageRead], offset: u32) -> u32 {
 }
 
 async fn run(
-    snap: &Snapshot,
+    state: &NamespaceState,
+    snap: &Arc<Snapshot>,
     req: &SearchRequest,
     reader: &TracedReader,
-    cfg: &EngineConfig,
+    trips_before: u32,
+) -> Result<Found> {
+    match find(state, snap, req, reader, trips_before).await {
+        Ok(found) => Ok(found),
+        Err(e) => Err(state.explain_missing(e, snap.manifest.epoch).await),
+    }
+}
+
+async fn find(
+    state: &NamespaceState,
+    snap: &Arc<Snapshot>,
+    req: &SearchRequest,
+    reader: &TracedReader,
     trips_before: u32,
 ) -> Result<Found> {
     let allow: Vec<Option<RoaringBitmap>> = snap.segments.iter().map(|s| allowed(s, req.filter.as_ref())).collect();
@@ -108,15 +122,16 @@ async fn run(
         if req.mode == Mode::Text {
             return Ok((Vec::new(), 0));
         }
-        by_vector(snap, req, reader, cfg, &allow, &tail, depth, trips_before).await
+        by_vector(snap, req, reader, &state.cfg, &allow, &tail, depth, trips_before).await
     };
     let text = async {
         if req.mode == Mode::Vector {
             return Ok(Vec::new());
         }
-        by_text(snap, &req.text, &reader.stage(trips_before + 1, "postings"), &allow, &tail, depth).await
+        let unindexed = snap.tail_text(&state.env).await?;
+        by_text(snap, unindexed, &req.text, &reader.stage(trips_before + 1, "postings"), &allow, &tail, depth).await
     };
-    let ((vectors, scanned), text) = futures::try_join!(vectors, text).map_err(replaced)?;
+    let ((vectors, scanned), text) = futures::try_join!(vectors, text)?;
 
     let ranked: Vec<(Key, f32)> = match req.mode {
         Mode::Vector => vectors.clone(),
@@ -124,7 +139,7 @@ async fn run(
         Mode::Hybrid => coldseek_text::fuse(&[keys(&vectors), keys(&text)]),
     };
     let top = &ranked[..ranked.len().min(req.k)];
-    let docs = fetch(snap, top, &reader.stage(trips_before + 3, "docs")).await.map_err(replaced)?;
+    let docs = fetch(snap, top, &reader.stage(trips_before + 3, "docs")).await?;
     let (vector_ranks, text_ranks) = (ranks(&vectors), ranks(&text));
     let hits = top
         .iter()
@@ -193,6 +208,7 @@ fn probes_for(base: usize, rows: u32, allow: Option<&RoaringBitmap>) -> usize {
 
 async fn by_text(
     snap: &Snapshot,
+    unindexed: Option<&TailText>,
     query: &str,
     reader: &TracedReader,
     allow: &[Option<RoaringBitmap>],
@@ -200,7 +216,6 @@ async fn by_text(
     depth: usize,
 ) -> Result<Vec<(Key, f32)>> {
     let terms = tokenize(query);
-    let unindexed = snap.tail_text().await?;
     // Every document counts, filtered out or not. Otherwise a filter would change
     // the score of the documents that pass it.
     let of_tail = unindexed.map(|t| t.index.stats(&terms)).unwrap_or_default();
