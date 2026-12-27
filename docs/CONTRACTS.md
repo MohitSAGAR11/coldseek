@@ -54,12 +54,13 @@ them is reached:
 | | Default for a month | For a day | A new search on a million papers |
 |---|---|---|---|
 | Reads from storage | 8 million | 1 million | 49 on average, 131 with the dearest filter |
-| Bytes sent | 3 GB | 375 MB | 53 KB, or 134 KB if reads are redirected |
+| Bytes sent | 3 GB | 375 MB | 53 KB, or 134 to 157 KB if reads are redirected |
 | Bytes downloaded | none, only counted | an eighth of the month | 2.7 MB |
 
 A day gets an eighth of the month, so that one bad day doesn't use up the rest. Bytes sent
 run out first. If the provider answers every read with a redirect to a CDN, as Hugging Face
-does, 3 GB are enough for about 22,000 new searches a month and 2,800 a day. The bytes were
+does, 3 GB are enough for about 20,000 new searches a month and 2,500 a day. The first one
+after a quiet while sends 250 to 300 KB, because it opens new connections. All of this was
 measured in a container with a stand-in for the storage, not with the real provider.
 
 **Five minutes.** Storage may also limit requests over minutes. The server makes at most
