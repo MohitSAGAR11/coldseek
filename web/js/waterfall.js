@@ -14,21 +14,26 @@ export function ticks(total) {
 const percent = (value) => Math.min(100, Math.max(0, value * 100));
 
 /**
- * Groups reads by round trip. A group that was served entirely from the cache
- * never went to storage, so it isn't numbered as a round trip.
+ * Groups reads by round trip. Steps served entirely from the cache never went to
+ * storage, so they aren't numbered as round trips. The check for changes runs
+ * beside the search, as a chain of its own, and gets a group of its own.
  */
 export function waterfall(trace) {
   const lastEnd = trace.reads.reduce((end, r) => Math.max(end, r.start_us + r.took_us), 0);
   const total = Math.max(trace.total_us, lastEnd, 1);
-  const byTrip = Map.groupBy(trace.reads, (r) => r.trip);
-  let numbered = 0;
-  const groups = [...byTrip.entries()]
-    .sort(([a], [b]) => a - b)
-    .map(([, reads]) => {
-      const stored = reads.some((r) => r.requests > 0);
-      if (stored) numbered += 1;
-      return { trip: stored ? numbered : null, rows: reads.toSorted((a, b) => a.start_us - b.start_us).map((r) => row(r, total)) };
-    });
+  const draw = (reads) => reads.toSorted((a, b) => a.start_us - b.start_us).map((r) => row(r, total));
+  const [checks, steps] = [true, false].map((wanted) => trace.reads.filter((r) => (r.stage === "freshness") === wanted));
+
+  const byTrip = [...Map.groupBy(steps, (r) => r.trip)].sort(([a], [b]) => a - b);
+  const groups = [];
+  let trip = 0;
+  for (const [, reads] of byTrip) {
+    const last = groups.at(-1);
+    if (reads.some((r) => r.requests > 0)) groups.push({ kind: "trip", trip: ++trip, rows: draw(reads) });
+    else if (last?.kind === "cache") last.rows.push(...draw(reads));
+    else groups.push({ kind: "cache", trip: null, rows: draw(reads) });
+  }
+  if (checks.length) groups.push({ kind: "check", trip: null, rows: draw(checks) });
   return { total, ticks: ticks(total).map((us) => ({ us, left: percent(us / total) })), groups };
 }
 

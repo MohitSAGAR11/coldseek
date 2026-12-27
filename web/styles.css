@@ -64,7 +64,10 @@ a:hover { text-decoration-thickness: 2px; }
 
 /* Header */
 
-.top p { max-width: 80ch; margin-top: 0.25rem; color: var(--ink-2); text-wrap: pretty; }
+.title { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
+.title a { font-size: 0.9375rem; }
+.top p { max-width: 46rem; margin-top: 0.35rem; color: var(--ink-2); text-wrap: pretty; }
+.top .lead { color: var(--ink); font-size: 1.125rem; }
 
 /* Search form */
 
@@ -134,13 +137,16 @@ button:hover { background: var(--shade); }
   flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem 1rem;
-  margin-top: 1.5rem;
+  margin-top: 1.25rem;
   padding: 0.75rem 1rem;
   background: var(--shade);
 }
 .notice p { max-width: 75ch; }
-.notice span { color: var(--ink-2); font-variant-numeric: tabular-nums; }
-.recorded { margin-top: 1.5rem; font-weight: 600; }
+#notice-clock { color: var(--ink-2); font-variant-numeric: tabular-nums; }
+#notice-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+#notice-clock:empty, #notice-actions:empty { display: none; }
+.recorded { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; margin-top: 1.5rem; }
+.recorded p { max-width: 75ch; font-weight: 600; }
 
 /* Results and trace */
 
@@ -174,7 +180,7 @@ h3 { font: 600 1.125rem/1.35 var(--serif); font-variant-numeric: lining-nums; ov
   overflow-wrap: anywhere;
 }
 
-.trace-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.rerun { margin-top: 1.25rem; }
 .help, .empty { margin-top: 0.4rem; color: var(--ink-2); font-size: 0.875rem; }
 .empty { margin-top: 1.25rem; }
 
@@ -258,7 +264,6 @@ footer p { max-width: 75ch; }
 @media (min-width: 60rem) {
   .columns { grid-template-columns: minmax(0, 1fr) 29rem; gap: 3.5rem; }
   .jump { display: none; }
-  #trace { position: sticky; top: 1rem; align-self: start; max-height: calc(100vh - 2rem); overflow-y: auto; }
 }
 
 @media (max-width: 30rem) {

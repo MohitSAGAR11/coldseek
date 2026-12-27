@@ -1,153 +1,153 @@
 [
  {
-  "id": "0704.1269",
-  "title": "Phase Transitions in the Coloring of Random Graphs",
-  "text": "We consider the problem of coloring the vertices of a large sparse random graph with a given number of colors so that no adjacent vertices have the same color. Using the cavity method, we present a detailed and systematic analytical study of the space of proper colorings (solutions). We show that for a fixed number of colors and as the average vertex degree (number of constraints) increases, the set of solutions undergoes several phase transitions similar to those observed in the mean field theory of glasses. First, at the clustering transition, the entropically dominant part of the phase space decomposes into an exponential number of pure states so that beyond this transition a uniform sampling of solutions becomes hard. Afterward, the space of solutions condenses over a finite number of the largest states and consequently the total entropy of solutions becomes smaller than the annealed one. Another transition takes place when in all the entropically dominant states a finite fraction of nodes freezes so that each of these nodes is allowed a single color in all the solutions inside the state. Eventually, above the coloring threshold, no more solutions are available. We compute all the critical connectivities for Erdos-Renyi and regular random graphs and determine their asymptotic values for large number of colors. Finally, we discuss the algorithmic consequences of our findings. We argue that the onset of computational hardness is not associated with the clustering transition and we suggest instead that the freezing transition might be the relevant phenomenon. We also discuss the performance of a simple local Walk-COL algorithm and of the belief propagation algorithm in the light of our results.",
+  "id": "1609.07228",
+  "title": "EFANNA : An Extremely Fast Approximate Nearest Neighbor Search Algorithm Based on kNN Graph",
+  "text": "Approximate nearest neighbor (ANN) search is a fundamental problem in many areas of data mining, machine learning and computer vision. The performance of traditional hierarchical structure (tree) based methods decreases as the dimensionality of data grows, while hashing based methods usually lack efficiency in practice. Recently, the graph based methods have drawn considerable attention. The main idea is that \\emph{a neighbor of a neighbor is also likely to be a neighbor}, which we refer as \\emph{NN-expansion}. These methods construct a $k$-nearest neighbor ($k$NN) graph offline. And at online search stage, these methods find candidate neighbors of a query point in some way (\\eg, random selection), and then check the neighbors of these candidate neighbors for closer ones iteratively. Despite some promising results, there are mainly two problems with these approaches: 1) These approaches tend to converge to local optima. 2) Constructing a $k$NN graph is time consuming. We find that these two problems can be nicely solved when we provide a good initialization for NN-expansion. In this paper, we propose EFANNA, an extremely fast approximate nearest neighbor search algorithm based on $k$NN Graph. Efanna nicely combines the advantages of hierarchical structure based methods and nearest-neighbor-graph based methods. Extensive experiments have shown that EFANNA outperforms the state-of-art algorithms both on approximate nearest neighbor search and approximate nearest neighbor graph construction. To the best of our knowledge, EFANNA is the fastest algorithm so far both on approximate nearest neighbor graph construction and approximate nearest neighbor search. A library EFANNA based on this research is released on Github.",
   "attrs": {
-   "year": 2007,
-   "month": 4,
-   "primary": "cond-mat.dis-nn",
    "categories": [
-    "cond-mat.dis-nn",
-    "cond-mat.stat-mech",
-    "cs.CC"
-   ]
+    "cs.CV"
+   ],
+   "month": 9,
+   "primary": "cs.CV",
+   "year": 2016
   }
  },
  {
-  "id": "0704.1821",
-  "title": "The S-parameter in Holographic Technicolor Models",
-  "text": "We study the S parameter, considering especially its sign, in models of electroweak symmetry breaking (EWSB) in extra dimensions, with fermions localized near the UV brane. Such models are conjectured to be dual to 4D strong dynamics triggering EWSB. The motivation for such a study is that a negative value of S can significantly ameliorate the constraints from electroweak precision data on these models, allowing lower mass scales (TeV or below) for the new particles and leading to easier discovery at the LHC. We first extend an earlier proof of S>0 for EWSB by boundary conditions in arbitrary metric to the case of general kinetic functions for the gauge fields or arbitrary kinetic mixing. We then consider EWSB in the bulk by a Higgs VEV showing that S is positive for arbitrary metric and Higgs profile, assuming that the effects from higher-dimensional operators in the 5D theory are sub-leading and can therefore be neglected. For the specific case of AdS_5 with a power law Higgs profile, we also show that S ~ + O(1), including effects of possible kinetic mixing from higher-dimensional operator (of NDA size) in the $5D$ theory. Therefore, our work strongly suggests that S is positive in calculable models in extra dimensions.",
+  "id": "2402.00943",
+  "title": "Approximate Nearest Neighbor Search with Window Filters",
+  "text": "We define and investigate the problem of $\\textit{c-approximate window search}$: approximate nearest neighbor search where each point in the dataset has a numeric label, and the goal is to find nearest neighbors to queries within arbitrary label ranges. Many semantic search problems, such as image and document search with timestamp filters, or product search with cost filters, are natural examples of this problem. We propose and theoretically analyze a modular tree-based framework for transforming an index that solves the traditional c-approximate nearest neighbor problem into a data structure that solves window search. On standard nearest neighbor benchmark datasets equipped with random label values, adversarially constructed embeddings, and image search embeddings with real timestamps, we obtain up to a $75\\times$ speedup over existing solutions at the same level of recall.",
   "attrs": {
-   "year": 2007,
-   "month": 4,
-   "primary": "hep-ph",
    "categories": [
-    "hep-ph"
-   ]
+    "cs.DS",
+    "cs.IR",
+    "cs.LG"
+   ],
+   "month": 2,
+   "primary": "cs.DS",
+   "year": 2024
   }
  },
  {
-  "id": "0704.2264",
-  "title": "Graphs with chromatic roots in the interval (1,2)",
-  "text": "We present an infinite family of 3-connected non-bipartite graphs with chromatic roots in the interval (1,2) thus resolving a conjecture of Jackson's in the negative. In addition, we briefly consider other graph classes that are conjectured to have no chromatic roots in (1,2).",
+  "id": "1804.03032",
+  "title": "Approximate k-NN Graph Construction: a Generic Online Approach",
+  "text": "Nearest neighbor search and k-nearest neighbor graph construction are two fundamental issues arise from many disciplines such as multimedia information retrieval, data-mining and machine learning. They become more and more imminent given the big data emerge in various fields in recent years. In this paper, a simple but effective solution both for approximate k-nearest neighbor search and approximate k-nearest neighbor graph construction is presented. These two issues are addressed jointly in our solution. On the one hand, the approximate k-nearest neighbor graph construction is treated as a search task. Each sample along with its k-nearest neighbors are joined into the k-nearest neighbor graph by performing the nearest neighbor search sequentially on the graph under construction. On the other hand, the built k-nearest neighbor graph is used to support k-nearest neighbor search. Since the graph is built online, the dynamic update on the graph, which is not possible from most of the existing solutions, is supported. This solution is feasible for various distance measures. Its effectiveness both as k-nearest neighbor construction and k-nearest neighbor search approaches is verified across different types of data in different scales, various dimensions and under different metrics.",
   "attrs": {
-   "year": 2007,
-   "month": 4,
-   "primary": "math.CO",
    "categories": [
-    "math.CO"
-   ]
+    "cs.IR",
+    "cs.CV"
+   ],
+   "month": 4,
+   "primary": "cs.IR",
+   "year": 2018
   }
  },
  {
-  "id": "0704.2617",
-  "title": "Regions without complex zeros for chromatic polynomials on graphs with bounded degree",
-  "text": "We prove that the chromatic polynomial $P_\\mathbb{G}(q)$ of a finite graph $\\mathbb{G}$ of maximal degree $\\D$ is free of zeros for $\\card q\\ge C^*(\\D)$ with $$ C^*(\\D) = \\min_{0<x<2^{1\\over \\D}-1} {(1+x)^{\\D-1}\\over x [2-(1+x)^\\D]} $$ This improves results by Sokal (2001) and Borgs (2005). Furthermore, we present a strengthening of this condition for graphs with no triangle-free vertices.",
+  "id": "1512.01775",
+  "title": "Approximate nearest neighbor search for $\\ell_p$-spaces ($2 < p < \\infty$) via embeddings",
+  "text": "While the problem of approximate nearest neighbor search has been well-studied for Euclidean space and $\\ell_1$, few non-trivial algorithms are known for $\\ell_p$ when ($2 < p < \\infty$). In this paper, we revisit this fundamental problem and present approximate nearest-neighbor search algorithms which give the first non-trivial approximation factor guarantees in this setting.",
   "attrs": {
-   "year": 2007,
-   "month": 4,
-   "primary": "math-ph",
    "categories": [
-    "math-ph",
-    "math.CO",
-    "math.MP"
-   ]
+    "cs.CG",
+    "cs.DS"
+   ],
+   "month": 12,
+   "primary": "cs.CG",
+   "year": 2015
   }
  },
  {
-  "id": "0704.2650",
-  "title": "Proper path-factors and interval edge-coloring of (3,4)-biregular bigraphs",
-  "text": "An interval coloring of a graph G is a proper coloring of E(G) by positive integers such that the colors on the edges incident to any vertex are consecutive. A (3,4)-biregular bigraph is a bipartite graph in which each vertex of one part has degree 3 and each vertex of the other has degree 4; it is unknown whether these all have interval colorings. We prove that G has an interval coloring using 6 colors when G is a (3,4)-biregular bigraph having a spanning subgraph whose components are paths with endpoints at 3-valent vertices and lengths in {2,4,6,8}. We provide sufficient conditions for the existence of such a subgraph.",
+  "id": "2010.09426",
+  "title": "LANNS: A Web-Scale Approximate Nearest Neighbor Lookup System",
+  "text": "Nearest neighbor search (NNS) has a wide range of applications in information retrieval, computer vision, machine learning, databases, and other areas. Existing state-of-the-art algorithm for nearest neighbor search, Hierarchical Navigable Small World Networks(HNSW), is unable to scale to large datasets of 100M records in high dimensions. In this paper, we propose LANNS, an end-to-end platform for Approximate Nearest Neighbor Search, which scales for web-scale datasets. Library for Large Scale Approximate Nearest Neighbor Search (LANNS) is deployed in multiple production systems for identifying topK ($100 \\leq topK \\leq 200$) approximate nearest neighbors with a latency of a few milliseconds per query, high throughput of 2.5k Queries Per Second (QPS) on a single node, on large ($\\sim$180M data points) high dimensional (50-2048 dimensional) datasets.",
   "attrs": {
-   "year": 2007,
-   "month": 4,
-   "primary": "math.CO",
    "categories": [
-    "math.CO"
-   ]
+    "cs.IR"
+   ],
+   "month": 10,
+   "primary": "cs.IR",
+   "year": 2020
   }
  },
  {
-  "id": "0704.3777",
-  "title": "On the Theory of Colorful Graphs",
-  "text": "The theory of colorful graphs can be developed by working in Galois field modulo (p), p > 2 and a prime number. The paper proposes a program of possible conversion of graph theory into a pleasant colorful appearance. We propose to paint the usual black (indicating presence of an edge) and white (indicating absence of an edge) edges of graphs using multitude of colors and study their properties. All colorful graphs considered here are simple, i.e. not having any multiple edges or self-loops. This paper is an invitation to the program of generalizing usual graph theory in this direction.",
+  "id": "2410.04462",
+  "title": "Tensor-Train Point Cloud Compression and Efficient Approximate Nearest-Neighbor Search",
+  "text": "Nearest-neighbor search in large vector databases is crucial for various machine learning applications. This paper introduces a novel method using tensor-train (TT) low-rank tensor decomposition to efficiently represent point clouds and enable fast approximate nearest-neighbor searches. We propose a probabilistic interpretation and utilize density estimation losses like Sliced Wasserstein to train TT decompositions, resulting in robust point cloud compression. We reveal an inherent hierarchical structure within TT point clouds, facilitating efficient approximate nearest-neighbor searches. In our paper, we provide detailed insights into the methodology and conduct comprehensive comparisons with existing methods. We demonstrate its effectiveness in various scenarios, including out-of-distribution (OOD) detection problems and approximate nearest-neighbor (ANN) search tasks.",
   "attrs": {
-   "year": 2007,
-   "month": 4,
-   "primary": "math.GM",
    "categories": [
-    "math.GM"
-   ]
+    "cs.CV",
+    "cs.LG"
+   ],
+   "month": 10,
+   "primary": "cs.CV",
+   "year": 2024
   }
  },
  {
-  "id": "0705.0422",
-  "title": "Frugal Colouring of Graphs",
-  "text": "A $k$-frugal colouring of a graph $G$ is a proper colouring of the vertices of $G$ such that no colour appears more than $k$ times in the neighbourhood of a vertex. This type of colouring was introduced by Hind, Molloy and Reed in 1997. In this paper, we study the frugal chromatic number of planar graphs, planar graphs with large girth, and outerplanar graphs, and relate this parameter with several well-studied colourings, such as colouring of the square, cyclic colouring, and $L(p,q)$-labelling. We also study frugal edge-colourings of multigraphs.",
+  "id": "1708.07775",
+  "title": "Subspace Approximation for Approximate Nearest Neighbor Search in NLP",
+  "text": "Most natural language processing tasks can be formulated as the approximated nearest neighbor search problem, such as word analogy, document similarity, machine translation. Take the question-answering task as an example, given a question as the query, the goal is to search its nearest neighbor in the training dataset as the answer. However, existing methods for approximate nearest neighbor search problem may not perform well owing to the following practical challenges: 1) there are noise in the data; 2) the large scale dataset yields a huge retrieval space and high search time complexity. In order to solve these problems, we propose a novel approximate nearest neighbor search framework which i) projects the data to a subspace based spectral analysis which eliminates the influence of noise; ii) partitions the training dataset to different groups in order to reduce the search space. Specifically, the retrieval space is reduced from $O(n)$ to $O(\\log n)$ (where $n$ is the number of data points in the training dataset). We prove that the retrieved nearest neighbor in the projected subspace is the same as the one in the original feature space. We demonstrate the outstanding performance of our framework on real-world natural language processing tasks.",
   "attrs": {
-   "year": 2007,
+   "categories": [
+    "cs.AI"
+   ],
+   "month": 8,
+   "primary": "cs.AI",
+   "year": 2017
+  }
+ },
+ {
+  "id": "1007.3296",
+  "title": "Approximate Nearest Neighbor Search for Low Dimensional Queries",
+  "text": "We study the Approximate Nearest Neighbor problem for metric spaces where the query points are constrained to lie on a subspace of low doubling dimension, while the data is high-dimensional. We show that this problem can be solved efficiently despite the high dimensionality of the data.",
+  "attrs": {
+   "categories": [
+    "cs.CG",
+    "cs.DS"
+   ],
+   "month": 7,
+   "primary": "cs.CG",
+   "year": 2010
+  }
+ },
+ {
+  "id": "2412.05921",
+  "title": "Learning Cluster Representatives for Approximate Nearest Neighbor Search",
+  "text": "Developing increasingly efficient and accurate algorithms for approximate nearest neighbor search is a paramount goal in modern information retrieval. A primary approach to addressing this question is clustering, which involves partitioning the dataset into distinct groups, with each group characterized by a representative data point. By this method, retrieving the top-k data points for a query requires identifying the most relevant clusters based on their representatives -- a routing step -- and then conducting a nearest neighbor search within these clusters only, drastically reducing the search space. The objective of this thesis is not only to provide a comprehensive explanation of clustering-based approximate nearest neighbor search but also to introduce and delve into every aspect of our novel state-of-the-art method, which originated from a natural observation: The routing function solves a ranking problem, making the function amenable to learning-to-rank. The development of this intuition and applying it to maximum inner product search has led us to demonstrate that learning cluster representatives using a simple linear function significantly boosts the accuracy of clustering-based approximate nearest neighbor search.",
+  "attrs": {
+   "categories": [
+    "cs.IR"
+   ],
+   "month": 12,
+   "primary": "cs.IR",
+   "year": 2024
+  }
+ },
+ {
+  "id": "2310.19126",
+  "title": "Worst-case Performance of Popular Approximate Nearest Neighbor Search Implementations: Guarantees and Limitations",
+  "text": "Graph-based approaches to nearest neighbor search are popular and powerful tools for handling large datasets in practice, but they have limited theoretical guarantees. We study the worst-case performance of recent graph-based approximate nearest neighbor search algorithms, such as HNSW, NSG and DiskANN. For DiskANN, we show that its \"slow preprocessing\" version provably supports approximate nearest neighbor search query with constant approximation ratio and poly-logarithmic query time, on data sets with bounded \"intrinsic\" dimension. For the other data structure variants studied, including DiskANN with \"fast preprocessing\", HNSW and NSG, we present a family of instances on which the empirical query time required to achieve a \"reasonable\" accuracy is linear in instance size. For example, for DiskANN, we show that the query procedure can take at least $0.1 n$ steps on instances of size $n$ before it encounters any of the $5$ nearest neighbors of the query.",
+  "attrs": {
+   "categories": [
+    "cs.DS",
+    "cs.CG",
+    "cs.LG"
+   ],
+   "month": 10,
+   "primary": "cs.DS",
+   "year": 2023
+  }
+ },
+ {
+  "id": "2405.14449",
+  "title": "Adversarial Schr\\\"odinger Bridge Matching",
+  "text": "The Schr\\\"odinger Bridge (SB) problem offers a powerful framework for combining optimal transport and diffusion models. A promising recent approach to solve the SB problem is the Iterative Markovian Fitting (IMF) procedure, which alternates between Markovian and reciprocal projections of continuous-time stochastic processes. However, the model built by the IMF procedure has a long inference time due to using many steps of numerical solvers for stochastic differential equations. To address this limitation, we propose a novel Discrete-time IMF (D-IMF) procedure in which learning of stochastic processes is replaced by learning just a few transition probabilities in discrete time. Its great advantage is that in practice it can be naturally implemented using the Denoising Diffusion GAN (DD-GAN), an already well-established adversarial generative modeling technique. We show that our D-IMF procedure can provide the same quality of unpaired domain translation as the IMF, using only several generation steps instead of hundreds. We provide the code at https://github.com/Daniil-Selikhanovych/ASBM.",
+  "attrs": {
+   "categories": [
+    "cs.LG"
+   ],
    "month": 5,
-   "primary": "cs.DM",
-   "categories": [
-    "cs.DM",
-    "cs.NI"
-   ]
-  }
- },
- {
-  "id": "0705.0492",
-  "title": "Colors Of Graphite On Silicon Dioxide",
-  "text": "Monoatomic layers of graphite can be electrically contacted and used as building blocks for new promising devices. These experiment are today possible thanks to the fact that very thin graphite can be identified on a dielectric substrate using a simple optical microscope. We investigate the mechanism behind the strong visibility of graphite and we discuss the importance of the substrate and of the microcope objective used for the imaging.",
-  "attrs": {
-   "year": 2007,
-   "month": 5,
-   "primary": "cond-mat.mes-hall",
-   "categories": [
-    "cond-mat.mes-hall",
-    "cond-mat.mtrl-sci"
-   ]
-  }
- },
- {
-  "id": "0705.3533",
-  "title": "Holographic Construction of Technicolor Theory",
-  "text": "We construct a dual description of technicolor theory based on the D4/D8 brane configuration. A strongly-coupled technicolor theory is identified as the effective theory on D-branes, and from the gauge/gravity correspondence, we explore the weakly-coupled holographic description of dynamical electroweak symmetry breaking. It is found from the D-brane probe action that the masses of W and Z bosons are given by the decay constant of technipion, and the technimesons become hierarchically heavy. Moreover, the couplings of heavier modes to standard model fermions are rather suppressed. The oblique correction parameters are also evaluated and found to be small except for the S parameter, which can be reduced by modifying the model. The fermion fields are introduced at the intersections of D-branes and their masses are generated via massive gauge bosons from open strings stretching between D-branes.",
-  "attrs": {
-   "year": 2007,
-   "month": 5,
-   "primary": "hep-ph",
-   "categories": [
-    "hep-ph",
-    "hep-th"
-   ]
-  }
- },
- {
-  "id": "0706.1526",
-  "title": "On Colorings of Squares of Outerplanar Graphs",
-  "text": "We study vertex colorings of the square $G^2$ of an outerplanar graph $G$. We find the optimal bound of the inductiveness, chromatic number and the clique number of $G^2$ as a function of the maximum degree $\\Delta$ of $G$ for all $\\Delta\\in \\nats$. As a bonus, we obtain the optimal bound of the choosability (or the list-chromatic number) of $G^2$ when $\\Delta \\geq 7$. In the case of chordal outerplanar graphs, we classify exactly which graphs have parameters exceeding the absolute minimum.",
-  "attrs": {
-   "year": 2007,
-   "month": 6,
-   "primary": "math.CO",
-   "categories": [
-    "math.CO"
-   ]
-  }
- },
- {
-  "id": "0706.1530",
-  "title": "Randomly coloring planar graphs with fewer colors than the maximum degree",
-  "text": "We study Markov chains for randomly sampling $k$-colorings of a graph with maximum degree $\\Delta$. Our main result is a polynomial upper bound on the mixing time of the single-site update chain known as the Glauber dynamics for planar graphs when $k=\\Omega(\\Delta/\\log{\\Delta})$. Our results can be partially extended to the more general case where the maximum eigenvalue of the adjacency matrix of the graph is at most $\\Delta^{1-\\eps}$, for fixed $\\eps > 0$. The main challenge when $k \\le \\Delta + 1$ is the possibility of \"frozen\" vertices, that is, vertices for which only one color is possible, conditioned on the colors of its neighbors. Indeed, when $\\Delta = O(1)$, even a typical coloring can have a constant fraction of the vertices frozen. Our proofs rely on recent advances in techniques for bounding mixing time using \"local uniformity\" properties.",
-  "attrs": {
-   "year": 2007,
-   "month": 6,
-   "primary": "math.PR",
-   "categories": [
-    "math.PR",
-    "math.CO"
-   ]
+   "primary": "cs.LG",
+   "year": 2024
   }
  }
 ]

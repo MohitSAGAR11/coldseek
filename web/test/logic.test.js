@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { formatBytes, formatDate, formatDuration, formatMonth, plural, tickLabels } from "../js/format.js";
+import { CATEGORIES } from "../js/categories.js";
+import { formatBytes, formatDate, formatDuration, formatMonth, formatWait, plural, tickLabels } from "../js/format.js";
+import { explain, waking } from "../js/messages.js";
 import { isRecording, isSearchReply, paperUrl } from "../js/reply.js";
 import { buildBody, buildFilter, fromParams, readForm, toParams } from "../js/request.js";
 import { ticks, waterfall } from "../js/waterfall.js";
@@ -25,6 +27,44 @@ test("an axis names its unit once", () => {
   assert.deepEqual(tickLabels([0]), ["0"]);
 });
 
+test("waiting times are said the way people say them", () => {
+  assert.deepEqual([null, 1, 12, 90, 91, 130, 600].map(formatWait),
+    ["a moment", "1 second", "12 seconds", "90 seconds", "about 2 minutes", "about 3 minutes", "about 10 minutes"]);
+});
+
+test("a spent allowance and a hurried visitor get different messages", () => {
+  const spent = explain({ problem: "budget_used_up", seconds: 130 });
+  const hurried = explain({ problem: "rate_limited", seconds: 12 });
+  assert.match(spent, /free/);
+  assert.match(spent, /about 3 minutes/);
+  assert.doesNotMatch(spent, /you/i);
+  assert.match(hurried, /12 seconds/);
+  assert.doesNotMatch(hurried, /free/);
+  // Whatever the server module can report has its own sentence.
+  const problems = ["timeout", "unreachable", "busy", "rate_limited", "budget_used_up", "not_found", "rejected", "failed", "malformed"];
+  assert.equal(new Set(problems.map((problem) => explain({ problem }))).size, problems.length);
+  assert.match(explain({ problem: "rejected", message: "k is too large" }), /k is too large/);
+});
+
+test("the wake-up message says why, how long, and what happens next", () => {
+  for (const message of [waking({}), waking({ queued: true }), waking({ recorded: true })]) {
+    assert.match(message, /about a minute/);
+    assert.match(message, /15 minutes/);
+    assert.match(message, /nothing is lost/);
+  }
+  assert.match(waking({ queued: true, recorded: true }), /Your search runs as soon as it is up/);
+  assert.match(waking({ recorded: true }), /Meanwhile, here is a recorded search/);
+  assert.doesNotMatch(waking({}), /recorded/);
+});
+
+test("the category filter offers computer science only, each once", () => {
+  const ids = CATEGORIES.map(([id]) => id);
+  assert.equal(new Set(ids).size, ids.length);
+  assert.ok(ids.every((id) => /^cs\.[A-Z]{2}$/.test(id) || id === "stat.ML"));
+  assert.equal(ids[0], "cs.LG");
+  assert.ok(CATEGORIES.every(([, name]) => name.length > 3));
+});
+
 test("dates are readable and tolerate missing parts", () => {
   assert.equal(formatMonth(2007, 3), "March 2007");
   assert.equal(formatMonth(2007, undefined), "2007");
@@ -40,7 +80,7 @@ test("an empty or endless query is refused", () => {
 
 test("years are checked before they are sent", () => {
   assert.deepEqual(form({ from: "2010", to: "2012" }).state, { query: "graphs", mode: "hybrid", from: 2010, to: 2012, category: null });
-  for (const bad of ["12", "1800", "2050", "20x4", "2e3"]) assert.ok(form({ from: bad }).errors.years, bad);
+  for (const bad of ["12", "1800", "1989", "2050", "20x4", "2e3"]) assert.ok(form({ from: bad }).errors.years, bad);
   assert.match(form({ from: "2015", to: "2014" }).errors.years, /before/);
 });
 
@@ -54,7 +94,7 @@ test("filters match the server's format", () => {
 });
 
 test("a search survives the trip through the page address", () => {
-  const { state } = form({ query: "a&b=c", mode: "text", from: "2001", category: "math.CO" });
+  const { state } = form({ query: "a&b=c", mode: "text", from: "2001", category: "cs.DM" });
   assert.deepEqual(readForm(fromParams(new URLSearchParams(toParams(state).toString())), 2026).state, state);
   assert.equal(readForm(fromParams(new URLSearchParams("q=a&mode=evil")), 2026).state.mode, "hybrid");
 });
@@ -107,9 +147,21 @@ test("reads are grouped by round trip and placed on one time axis", () => {
 
   assert.deepEqual(chart.groups.map((g) => g.rows.map((r) => r.stage)), [["codes", "postings"], ["rerank"], ["docs"]]);
   // Cached steps aren't round trips, so the numbers match the server's count.
-  assert.deepEqual(chart.groups.map((g) => g.trip), [1, null, 2]);
+  assert.deepEqual(chart.groups.map((g) => [g.kind, g.trip]), [["trip", 1], ["cache", null], ["trip", 2]]);
   assert.deepEqual(chart.groups[0].rows.map((r) => [r.left, r.width]), [[0, 50], [10, 30]]);
   assert.equal(chart.groups[1].rows[0].source, "cache");
+});
+
+test("the check for changes is a group of its own, and cached steps are joined", () => {
+  const cached = { requests: 0, bytes: 0, cache_hits: 4 };
+  const reads = [
+    read({ trip: 1, stage: "codes", ...cached }),
+    read({ trip: 1, stage: "freshness", requests: 4, bytes: 0, start_us: 5 }),
+    read({ trip: 2, stage: "rerank", start_us: 20, ...cached }),
+    read({ trip: 3, stage: "docs", start_us: 30, ...cached }),
+  ];
+  const { groups } = waterfall({ total_us: 1000, reads });
+  assert.deepEqual(groups.map((g) => [g.kind, g.rows.map((r) => r.stage)]), [["cache", ["codes", "rerank", "docs"]], ["check", ["freshness"]]]);
 });
 
 test("bars never leave the axis, whatever the trace says", () => {

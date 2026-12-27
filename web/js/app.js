@@ -2,108 +2,84 @@
 
 import { API_BASE, NAMESPACE } from "../config.js";
 import { CATEGORIES } from "./categories.js";
-import { byId, el, setMessage } from "./dom.js";
-import { formatCount, formatDate } from "./format.js";
+import { byId, el, handOverFocus, setMessage } from "./dom.js";
+import { formatDate } from "./format.js";
+import { explain, waking as wakingMessage } from "./messages.js";
+import { notify } from "./notice.js";
 import { isRecording } from "./reply.js";
 import { buildBody, buildFilter, fromParams, readForm, toParams } from "./request.js";
 import { Server } from "./server.js";
 import { drawHits, drawTrace, summarize } from "./view.js";
 
-const EXAMPLES = [
-  "gravitational waves from merging neutron stars",
-  "why language models make things up",
-  "lower bounds for graph colouring",
-];
+const EXAMPLES = ["hallucination in large language models", "approximate nearest neighbor search", "coloring planar graphs"];
 const SLOW_AFTER_MS = 3_000;
 const NOTHING_YET = "Results appear here. Pick an example above or type your own search.";
+const UNREACHABLE = { ok: false, problem: "unreachable" };
 
-const server = new Server(API_BASE, NAMESPACE);
+const server = new Server(API_BASE, NAMESPACE, { visible });
 const form = byId("search");
 
-/** The last live search, with its latest cached and cold run. */
-let shown = null;
-let showingRecording = false;
-let awake = false;
-/** Set while waiting for the server: { answered: Promise<boolean>, since }. */
+/** What is drawn: { state, runs: { cached, cold }, recorded }. */
+let screen = null;
+/** Set while waiting for the server: { done: Promise<{ up, waited }>, since }. */
 let waking = null;
+/** True from the start of a search until its result or its error is shown. */
+let searching = false;
 /** True while a search waits for the server to wake up. */
 let queued = false;
 let current = new AbortController();
-let clock = null;
 
-// Notices
-
-function notify(text, { action = null, since = null } = {}) {
-  clearInterval(clock);
-  setMessage(byId("notice-text"), text);
-  byId("notice").hidden = !text;
-  const button = byId("notice-action");
-  button.hidden = !action;
-  button.textContent = action?.label ?? "";
-  button.onclick = action?.run ?? null;
-  // Outside of the status text, so that screen readers don't hear every second.
-  const seconds = byId("notice-clock");
-  const tick = () => (seconds.textContent = `${Math.round((performance.now() - since) / 1000)} s so far`);
-  seconds.textContent = "";
-  if (since !== null) {
-    tick();
-    clock = setInterval(tick, 1000);
-  }
-}
-
-function explain(result, retry) {
-  const again = { label: "Try again", run: retry };
-  switch (result.problem) {
-    case "rate_limited":
-      return notify(result.seconds
-        ? `That was more searches than this small server allows. Try again in ${result.seconds} seconds.`
-        : "That was more searches than this small server allows. Wait a moment and try again.", { action: again });
-    case "timeout":
-      return notify("The server took longer than a minute, so this search was stopped.", { action: again });
-    case "rejected":
-      return notify(result.message ? `The server refused this search: ${result.message}` : "The server refused this search.");
-    case "malformed":
-      return notify("The server sent a reply this page can't read. The page may be out of date, so try reloading it.", { action: again });
-    case "failed":
-      return notify("Something went wrong on the server. The search didn't run.", { action: again });
-    default:
-      return notify("The server isn't answering. It may be down, or your connection may be.", { action: again });
-  }
+/** Resolves once somebody can see the page. */
+function visible() {
+  if (document.visibilityState === "visible") return Promise.resolve();
+  return new Promise((resolve) => {
+    document.addEventListener("visibilitychange", function check() {
+      if (document.visibilityState !== "visible") return;
+      document.removeEventListener("visibilitychange", check);
+      resolve();
+    });
+  });
 }
 
 // Waking the server
 
-/** Resolves to true when the server is up. Calls made meanwhile share one wait. */
+/** Resolves to { up, waited }. Calls made meanwhile share one wait. */
 function wake() {
   if (!waking) {
-    const answered = server.waitUntilAwake(announceWaking).then((up) => {
-      awake = up;
+    const state = { since: null, done: null };
+    state.done = server.waitUntilAwake((since) => {
+      state.since = since;
+      announceWaking();
+    }).then((up) => {
       waking = null;
-      if (up) showPaperCount();
-      return up;
+      return { up, waited: state.since !== null };
     });
-    waking = { answered, since: null };
+    waking = state;
   }
-  return waking.answered;
+  return waking.done;
 }
 
-function announceWaking(since) {
-  waking.since = since;
-  const next = queued ? " Your search runs as soon as it is up." : "";
-  notify(`The server is waking up. It runs on a free plan that sleeps when nobody uses it, and starting can take about a minute.${next}`, { since });
+/** Called again whenever the message has something new to say. */
+async function announceWaking() {
+  if (waking?.since == null) return;
+  busy(false);
+  notify(wakingMessage({ queued, recorded: screen?.recorded }), { since: waking.since, reveal: queued });
+  if (!screen && (await showRecording())) announceWaking();
 }
 
 /** Before the first search, so that the first one doesn't have to wait. */
 async function wakeInAdvance() {
-  const up = await wake();
-  if (queued || isBusy()) return; // The search shows its own messages.
-  if (up) notify("");
-  else explain({ problem: "unreachable" }, wakeInAdvance);
-}
-
-async function showPaperCount() {
-  const count = await server.paperCount();
-  if (count) byId("paper-count").textContent = formatCount(count);
+  const { up, waited } = await wake();
+  if (searching) return; // The search shows its own messages.
+  if (!up) return notify(explain(UNREACHABLE), { actions: [{ label: "Try again", run: wakeInAdvance }] });
+  notify("");
+  if (!waited) return;
+  // Someone who watched the recording while waiting gets the real thing. If they
+  // have started to type something else, they decide when to search.
+  const live = screen?.recorded && sameState(readValues().state, screen.state);
+  if (live) await search(screen.state, false);
+  if (searching || byId("notice-text").textContent) return; // Something else has happened meanwhile.
+  notify(live ? "The server is up now, and this search just ran live." : "The server is up now.");
 }
 
 // Searching
@@ -112,67 +88,112 @@ async function search(state, fresh) {
   current.abort();
   current = new AbortController();
   const { signal } = current;
-  const retry = () => search(state, fresh);
 
-  busy(true);
+  searching = true;
+  queued = false;
   notify("");
-  const slow = setTimeout(() => notify("Still searching.", { since: performance.now() - SLOW_AFTER_MS }), SLOW_AFTER_MS);
-  let result = awake ? await server.search(buildBody(state, fresh), signal) : { ok: false, problem: "unreachable" };
-  clearTimeout(slow);
-  if (result.problem === "cancelled" || signal.aborted) return;
-
+  busy(true);
+  let result = server.isLikelyAwake() ? await ask(state, fresh, signal) : UNREACHABLE;
+  if (signal.aborted) return;
   if (result.problem === "unreachable") {
     // Probably asleep. Wait for it, then run the search once more.
-    awake = false;
     queued = true;
-    if (waking?.since != null) announceWaking(waking.since);
-    const up = await wake();
+    announceWaking();
+    const { up } = await wake();
     if (signal.aborted) return;
     queued = false;
     notify("");
-    if (up) result = await server.search(buildBody(state, fresh), signal);
-    if (result.problem === "cancelled" || signal.aborted) return;
+    busy(true);
+    if (up) result = await ask(state, fresh, signal);
+    if (signal.aborted) return;
   }
-
+  searching = false;
   busy(false);
-  if (!result.ok) {
-    if (!shown && !showingRecording) byId("summary").textContent = NOTHING_YET;
-    return explain(result, retry);
-  }
+  if (!result.ok) return showProblem(result, () => search(state, fresh), signal);
   notify("");
   show(state, { fresh, reply: result.reply, clientMs: result.clientMs });
 }
 
-function isBusy() {
-  return byId("output").hasAttribute("data-busy");
+async function ask(state, fresh, signal) {
+  const started = performance.now();
+  const slow = setTimeout(() => notify("Still searching.", { since: started, reveal: true }), SLOW_AFTER_MS);
+  const result = await server.search(buildBody(state, fresh), signal);
+  clearTimeout(slow);
+  return result;
+}
+
+async function showProblem(result, retry, signal) {
+  if (!screen) byId("summary").textContent = NOTHING_YET;
+  const again = { label: "Try again", run: retry };
+  const instead = { label: "Show a recorded search", run: () => showRecording().then(() => notify("")) };
+  const helpless = ["budget_used_up", "not_found"].includes(result.problem);
+  const recorded = helpless && !screen?.recorded && (await recording());
+  if (signal.aborted) return;
+  const actions = result.problem === "rejected" ? [] : [...(recorded ? [instead] : []), again];
+  notify(explain(result), { actions, reveal: true });
 }
 
 function busy(on) {
-  if (on && !shown && !showingRecording) byId("summary").textContent = "Searching.";
+  if (!screen) byId("summary").textContent = on ? "Searching." : NOTHING_YET;
   byId("output").toggleAttribute("data-busy", on);
   byId("output").setAttribute("aria-busy", String(on));
 }
 
 function show(state, run) {
-  const same = shown && JSON.stringify(shown.state) === JSON.stringify(state);
-  shown = { state, runs: { ...(same ? shown.runs : {}), [run.fresh ? "cold" : "cached"]: run } };
-  showingRecording = false;
-  setMessage(byId("recorded"), "");
-  draw(state, run, shown.runs);
+  const before = screen && !screen.recorded && sameState(screen.state, state) ? screen.runs : {};
+  screen = { state, runs: { ...before, [run.fresh ? "cold" : "cached"]: run }, recorded: false };
+  handOverFocus(byId("recorded"));
+  byId("recorded").hidden = true;
+  draw(run);
 }
 
-function draw(state, run, runs) {
+function draw(run) {
+  const { state, runs } = screen;
   byId("summary").textContent = summarize(run.reply, state.query, buildFilter(state) !== null);
   byId("jump").hidden = false;
+  byId("rerun").hidden = false;
   drawHits(run.reply.hits, state.mode);
   drawTrace(run, runs);
 }
 
+const sameState = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+// The recording
+
+let recordingFile = null;
+
+/** The recorded search, or null. The page works without one. */
+function recording() {
+  recordingFile ??= fetch("./recorded.json")
+    .then((response) => (response.ok ? response.json() : null))
+    .then((file) => (isRecording(file) ? file : null))
+    .catch(() => null);
+  return recordingFile;
+}
+
+/** Resolves to true if the recording is on screen afterwards. */
+async function showRecording() {
+  const before = screen;
+  const file = await recording();
+  if (!file || screen !== before) return Boolean(screen?.recorded);
+  const { request, runs, recorded_at: date, setup } = file;
+  const state = { query: request.query, mode: request.mode, from: null, to: null, category: null };
+  const asRun = (r) => ({ fresh: r.fresh, reply: r.response, clientMs: r.client_ms });
+  const [cold, cached] = [true, false].map((fresh) => runs.find((r) => r.fresh === fresh)).map((r) => r && asRun(r));
+  screen = { state, runs: { cold, cached }, recorded: true };
+  if (!form.elements.query.value) fillForm(state);
+  byId("recorded-text").textContent = `This is a recording from ${formatDate(date)}, not a live result. The search “${request.query}” ran on ${setup}.`;
+  byId("recorded").hidden = false;
+  draw(cold ?? cached);
+  return true;
+}
+
 // The form
 
-function formValues() {
+function readValues() {
   const data = new FormData(form);
-  return Object.fromEntries(["query", "mode", "from", "to", "category"].map((name) => [name, data.get(name) ?? ""]));
+  const values = Object.fromEntries(["query", "mode", "from", "to", "category"].map((name) => [name, data.get(name) ?? ""]));
+  return readForm(values, new Date().getFullYear());
 }
 
 function fillForm(values) {
@@ -185,7 +206,7 @@ function fillForm(values) {
 
 /** Reads the form and shows what is wrong with it. Returns null if anything is. */
 function checkedForm() {
-  const { state, errors = {} } = readForm(formValues(), new Date().getFullYear());
+  const { state, errors = {} } = readValues();
   setMessage(byId("query-error"), errors.query);
   setMessage(byId("years-error"), errors.years);
   form.elements.query.setAttribute("aria-invalid", String(Boolean(errors.query)));
@@ -202,12 +223,6 @@ function submit() {
   search(state, false);
 }
 
-/** Repeats the search on screen, so both runs can be compared. */
-function runCold() {
-  const state = shown?.state ?? checkedForm();
-  if (state) search(state, true);
-}
-
 function openAddress() {
   fillForm(fromParams(new URLSearchParams(location.search)));
   if (!form.elements.query.value) return false;
@@ -216,34 +231,9 @@ function openAddress() {
   return true;
 }
 
-// The recording
-
-async function showRecording() {
-  let file;
-  try {
-    const response = await fetch("./recorded.json");
-    if (!response.ok) return;
-    file = await response.json();
-  } catch {
-    return; // No usable recording. The page works without it.
-  }
-  if (!isRecording(file) || shown) return;
-  const { request, runs, recorded_at: date, setup } = file;
-  const asRun = (r) => r && { fresh: r.fresh, reply: r.response, clientMs: r.client_ms };
-  const [cold, cached] = [asRun(runs.find((r) => r.fresh)), asRun(runs.find((r) => !r.fresh))];
-  showingRecording = true;
-  // So that the same search can be repeated live with one click.
-  if (!form.elements.query.value) fillForm({ query: request.query, mode: request.mode });
-  setMessage(byId("recorded"), `Recorded on ${formatDate(date)}, not live. The search was “${request.query}” (${request.mode}), run on ${setup}.`);
-  draw({ query: request.query, mode: request.mode }, cold ?? cached, { cold, cached });
-}
-
 // Start
 
-for (const [field, categories] of Object.entries(CATEGORIES)) {
-  const options = Object.entries(categories).map(([id, name]) => el("option", { value: id }, `${name} (${id})`));
-  byId("category").append(el("optgroup", { label: field }, ...options));
-}
+byId("category").append(...CATEGORIES.map(([id, name]) => el("option", { value: id }, `${name} (${id})`)));
 for (const query of EXAMPLES) {
   const button = el("button", { type: "button" }, query);
   button.addEventListener("click", () => {
@@ -256,7 +246,9 @@ form.addEventListener("submit", (event) => {
   event.preventDefault();
   submit();
 });
-byId("cold").addEventListener("click", runCold);
+// Both repeat what is on screen, whatever the form says by now.
+byId("cold").addEventListener("click", () => search(screen.state, true));
+byId("recorded-run").addEventListener("click", () => search(screen.state, false));
 addEventListener("popstate", openAddress);
 
 byId("summary").textContent = NOTHING_YET;
