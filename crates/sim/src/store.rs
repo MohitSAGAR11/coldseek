@@ -1,5 +1,5 @@
 //! The one store all servers share. It records every change, and checks on each
-//! that the protocol in docs/CONTRACTS.md is being followed.
+//! that the protocol in docs/DESIGN.md is being followed.
 
 use std::collections::BTreeSet;
 use std::fmt;

@@ -1,8 +1,7 @@
-# Contracts
+# Design reference
 
-The signatures in each crate's `src/` are the contract. Fill in the bodies. Private
-modules, helpers and extra public items are yours to add. If a signature is wrong,
-say so in your report and explain why, because other people are coding against it.
+What the code relies on, what it promises, and where the limits are.
+[WALKTHROUGH.md](WALKTHROUGH.md) explains the ideas behind it.
 
 ## Invariants
 
@@ -163,19 +162,3 @@ guests can see, default `arxiv`),
 `COLDSEEK_STORAGE_READS_PER_MONTH` (default 8000000), `COLDSEEK_STORAGE_READS_PER_5_MINUTES`
 (default 4000), `COLDSEEK_BYTES_SENT_PER_MONTH` (default 3000000000),
 `COLDSEEK_BYTES_FETCHED_PER_MONTH` (no cap by default), see above, `PORT` (default 8080).
-
-## Working rules
-
-- Edit only the paths you own. Add dependencies in your own crate's `Cargo.toml`,
-  not the workspace root.
-- Write the test first, and watch it fail.
-- Build and test only your crate: `cargo test -p <crate>`, with `CARGO_BUILD_JOBS=2`.
-  Five people share one machine with about 8 GB of free RAM.
-- A normal test run finishes within a minute. Mark anything slower `#[ignore]`, run it
-  yourself, and report the result.
-- `cargo fmt` and `cargo clippy -p <crate> --all-targets -- -D warnings` must pass.
-- No `unwrap` or `expect` on anything that can fail at runtime outside tests.
-- Files stay under 800 lines and functions under about 50.
-- Comments explain why, not what. No unmeasured performance claims anywhere.
-- Commit to your branch with conventional messages and no co-author or tool credits.
-  Don't push, and don't touch other branches.

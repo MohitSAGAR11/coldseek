@@ -1,4 +1,4 @@
-//! Opens the object store named by the environment. See docs/CONTRACTS.md.
+//! Opens the object store named by the environment. See docs/DESIGN.md.
 
 use std::sync::Arc;
 use std::time::Duration;

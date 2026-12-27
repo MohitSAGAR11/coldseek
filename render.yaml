@@ -5,6 +5,9 @@ services:
     name: coldseek
     runtime: docker
     plan: free
+    # Next to the storage: Hugging Face's gateway is in us-east-1, which is Virginia.
+    # A search waits for several requests one after another, so distance adds up.
+    region: virginia
     healthCheckPath: /healthz
     autoDeployTrigger: checksPass
     # Free build minutes are limited, so only changes to the server rebuild it.

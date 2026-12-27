@@ -1,4 +1,4 @@
-//! Settings from the environment, checked once at startup. See docs/CONTRACTS.md.
+//! Settings from the environment, checked once at startup. See docs/DESIGN.md.
 
 use std::{env, path::PathBuf, time::Duration};
 
