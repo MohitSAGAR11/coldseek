@@ -33,8 +33,9 @@ use crate::{
     tail_text::TailText,
 };
 
-/// Candidates each ranking contributes to a hybrid result.
-const FUSION_DEPTH: usize = 60;
+/// Candidates each ranking contributes to a hybrid result, or more if more
+/// results are wanted.
+pub const FUSION_DEPTH: usize = 60;
 const TRIPS: u32 = 3;
 /// Trips used by `NamespaceState::refresh` to find and open the indexes.
 const OPEN_TRIPS: u32 = 2;
@@ -136,7 +137,7 @@ async fn find(
     let ranked: Vec<(Key, f32)> = match req.mode {
         Mode::Vector => vectors.clone(),
         Mode::Text => text.clone(),
-        Mode::Hybrid => coldseek_text::fuse(&[keys(&vectors), keys(&text)]),
+        Mode::Hybrid => coldseek_text::fuse_scores(&vectors, &text, depth, coldseek_text::TEXT_SHARE),
     };
     let top = &ranked[..ranked.len().min(req.k)];
     let docs = fetch(snap, top, &reader.stage(trips_before + 3, "docs")).await?;
@@ -268,10 +269,6 @@ fn best(mut all: Vec<(Key, f32)>, depth: usize) -> Vec<(Key, f32)> {
     all.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     all.truncate(depth);
     all
-}
-
-fn keys(list: &[(Key, f32)]) -> Vec<Key> {
-    list.iter().map(|(k, _)| *k).collect()
 }
 
 fn ranks(list: &[(Key, f32)]) -> HashMap<Key, u32> {
