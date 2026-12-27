@@ -45,6 +45,13 @@ fn op(id: String) -> WalOp {
 #[tokio::test]
 #[ignore = "needs a real S3 server, see the top of this file"]
 async fn only_one_of_many_conditional_writes_wins() {
+    // One round can pass by luck, even on a service that gets this wrong half the time.
+    for _ in 0..8 {
+        one_round_of_conditional_writes().await;
+    }
+}
+
+async fn one_round_of_conditional_writes() {
     let (store, ns) = setup("conditional");
     let key = Path::from(ns.manifest());
 

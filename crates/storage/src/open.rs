@@ -45,6 +45,16 @@ fn require(var: &impl Fn(&str) -> Option<String>, name: &str) -> Result<String> 
     var(name).ok_or_else(|| Error::invalid(format!("{name} is not set")))
 }
 
+/// Whether the service lets only one of several simultaneous conditional writes
+/// succeed. `tests/s3.rs` finds out.
+fn atomic_writes(var: &impl Fn(&str) -> Option<String>) -> Result<bool> {
+    match var("S3_ATOMIC_WRITES").map(|v| v.to_ascii_lowercase()).as_deref() {
+        None | Some("true" | "1") => Ok(true),
+        Some("false" | "0") => Ok(false),
+        Some(_) => Err(Error::invalid("S3_ATOMIC_WRITES must be true or false")),
+    }
+}
+
 fn local(path: &str) -> Result<Arc<dyn ObjectStore>> {
     std::fs::create_dir_all(path).map_err(Error::storage)?;
     let files = LocalFileSystem::new_with_prefix(path).map_err(Error::storage)?.with_fsync(true);
@@ -73,7 +83,13 @@ fn s3(var: &impl Fn(&str) -> Option<String>) -> Result<Arc<dyn ObjectStore>> {
         let store = builder.clone().with_retry(retry).build();
         store.map_err(|_| Error::invalid("the S3_* variables don't describe a usable store, check S3_ENDPOINT"))
     };
-    let conditional = Conditional::Unrepeated(Arc::new(build(0)?));
+    let once = Arc::new(build(0)?);
+    let conditional = if atomic_writes(var)? {
+        Conditional::Unrepeated(once)
+    } else {
+        tracing::warn!("S3_ATOMIC_WRITES is false: only one server may write to this bucket");
+        Conditional::InTurn(once, Arc::default())
+    };
     Ok(Arc::new(ConditionalStore { inner: Arc::new(build(MAX_RETRIES)?), conditional }))
 }
 
@@ -166,6 +182,16 @@ mod tests {
         let all = s3_vars("http://localhost:1".into());
         assert!(store_from(&all).is_ok());
         assert!(store_from(|name| if name == "S3_ALLOW_HTTP" { None } else { all(name) }).is_err());
+    }
+
+    #[test]
+    fn writes_take_turns_only_if_asked_to() {
+        let open = |value: Option<&'static str>| {
+            let all = s3_vars("https://example.invalid".into());
+            store_from(move |name| if name == "S3_ATOMIC_WRITES" { value.map(Into::into) } else { all(name) })
+        };
+        assert!(open(None).is_ok() && open(Some("true")).is_ok() && open(Some("False")).is_ok());
+        assert!(open(Some("no idea")).is_err(), "a typo must not pick the unsafe choice");
     }
 
     #[tokio::test]
