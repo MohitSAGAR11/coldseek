@@ -12,6 +12,7 @@ mod judged;
 mod latency;
 mod load;
 mod prepare;
+mod publish;
 mod quality;
 mod recall;
 mod report;
@@ -38,6 +39,8 @@ enum Command {
     Embed(embed::Args),
     /// Build a namespace in the store named by the environment
     Load(load::Args),
+    /// Copy a finished namespace from this machine to the store named by the environment
+    Publish(publish::Args),
     /// Compare vector search with exact search
     Recall(recall::Args),
     /// Time queries against a running server
@@ -56,6 +59,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Prepare(args) => prepare::run(&args),
         Command::Embed(args) => embed::run(&args),
         Command::Load(args) => load::run(&args).await,
+        Command::Publish(args) => publish::run(&args).await,
         Command::Recall(args) => recall::run(&args).await,
         Command::Latency(args) => latency::run(&args).await,
         Command::Quality(args) => quality::run(&args).await,
