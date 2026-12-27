@@ -20,7 +20,7 @@ use coldseek_core::{
     types::normalized,
 };
 use coldseek_storage::TracedReader;
-use coldseek_text::{CorpusStats, tokenize};
+use coldseek_text::{CorpusStats, TextHits, titles_first, tokenize};
 use coldseek_vector::{SearchParams, dot};
 use futures::future::try_join_all;
 use roaring::RoaringBitmap;
@@ -127,21 +127,22 @@ async fn find(
     };
     let text = async {
         if req.mode == Mode::Vector {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let unindexed = snap.tail_text(&state.env).await?;
         by_text(snap, unindexed, &req.text, &reader.stage(trips_before + 1, "postings"), &allow, &tail, depth).await
     };
-    let ((vectors, scanned), text) = futures::try_join!(vectors, text)?;
+    let ((vectors, scanned), (text, titled)) = futures::try_join!(vectors, text)?;
 
     let ranked: Vec<(Key, f32)> = match req.mode {
         Mode::Vector => vectors.clone(),
         Mode::Text => text.clone(),
         Mode::Hybrid => coldseek_text::fuse_scores(&vectors, &text, depth, coldseek_text::TEXT_SHARE),
     };
+    let ranked = titles_first(&titled, ranked);
     let top = &ranked[..ranked.len().min(req.k)];
     let docs = fetch(snap, top, &reader.stage(trips_before + 3, "docs")).await?;
-    let (vector_ranks, text_ranks) = (ranks(&vectors), ranks(&text));
+    let (vector_ranks, text_ranks) = (ranks(&vectors), ranks(&titles_first(&titled, text)));
     let hits = top
         .iter()
         .zip(docs)
@@ -194,7 +195,7 @@ async fn by_vector(
     .await?;
     let scanned = per_segment.iter().map(|h| h.scanned).sum();
     let in_tail = tail.iter().map(|i| ((TAIL, i), dot(&query, &snap.tail_doc(i as usize).vector)));
-    let indexed = per_segment.iter().enumerate().flat_map(|(s, h)| tag(s, &h.hits));
+    let indexed = (0..).zip(&per_segment).flat_map(|(segment, h)| tag(segment, &h.hits));
     Ok((best(indexed.chain(in_tail).collect(), depth), scanned))
 }
 
@@ -209,6 +210,7 @@ fn probes_for(base: usize, rows: u32, allow: Option<&RoaringBitmap>) -> usize {
     (base as f64 * scarcity.sqrt().clamp(1.0, MOST)).round() as usize
 }
 
+/// The best documents by keywords, and those whose title is the query.
 async fn by_text(
     snap: &Snapshot,
     unindexed: Option<&TailText>,
@@ -217,7 +219,7 @@ async fn by_text(
     allow: &[Option<RoaringBitmap>],
     tail: &RoaringBitmap,
     depth: usize,
-) -> Result<Vec<(Key, f32)>> {
+) -> Result<(Vec<(Key, f32)>, Vec<(Key, f32)>)> {
     let terms = tokenize(query);
     // Every document counts, filtered out or not. Otherwise a filter would change
     // the score of the documents that pass it.
@@ -229,11 +231,13 @@ async fn by_text(
     .await?;
     let in_tail = match unindexed {
         Some(t) => t.index.search(&t.file, &terms, &stats, depth, Some(tail)).await?,
-        None => Vec::new(),
+        None => TextHits::default(),
     };
-    let in_tail = in_tail.iter().map(|h| ((TAIL, h.row), h.score));
-    let indexed = per_segment.iter().enumerate().flat_map(|(s, hits)| tag(s, hits));
-    Ok(best(indexed.chain(in_tail).collect(), depth))
+    let merge = |list: fn(&TextHits) -> &[ScoredRow]| {
+        let indexed = (0..).zip(&per_segment).flat_map(|(segment, hits)| tag(segment, list(hits)));
+        best(indexed.chain(tag(TAIL, list(&in_tail))).collect(), depth)
+    };
+    Ok((merge(|hits| &hits.ranked), merge(|hits| &hits.titled)))
 }
 
 async fn fetch(snap: &Snapshot, top: &[(Key, f32)], reader: &TracedReader) -> Result<Vec<StoredDoc>> {
@@ -263,8 +267,8 @@ pub fn stored(d: &Document) -> StoredDoc {
     StoredDoc { id: d.id.clone(), title: d.title.clone(), text: d.text.clone(), attrs: d.attrs.clone() }
 }
 
-fn tag(segment: usize, hits: &[ScoredRow]) -> impl Iterator<Item = (Key, f32)> {
-    hits.iter().map(move |h| ((segment as u32, h.row), h.score))
+fn tag(segment: u32, hits: &[ScoredRow]) -> impl Iterator<Item = (Key, f32)> {
+    hits.iter().map(move |h| ((segment, h.row), h.score))
 }
 
 fn best(mut all: Vec<(Key, f32)>, depth: usize) -> Vec<(Key, f32)> {

@@ -20,13 +20,13 @@ async fn matches_a_hand_computed_example() {
     let (blobs, index) = text_index(&PETS).await;
     let query = terms("cat");
     let stats = index.stats(&query);
-    assert_eq!(stats, CorpusStats { docs: 3, tokens: 9, doc_freq: [("cat".to_owned(), 2)].into() });
+    assert_eq!(stats, CorpusStats { docs: 3, tokens: 9, doc_freq: [("cat".to_owned(), 2)].into(), title_terms: 0 });
 
     // idf = ln(1 + (3 - 2 + 0.5) / (2 + 0.5)) = ln 1.6 = 0.4700036292
     // row 0: tf 2, length 3: K = 1.2 * (0.25 + 0.75 * 3/3) = 1.2, idf * 2 * 2.2 / 3.2 = 0.6462549902
     // row 2: tf 1, length 4: K = 1.2 * (0.25 + 0.75 * 4/3) = 1.5, idf * 1 * 2.2 / 2.5 = 0.4136031937
     let want = [(0, 0.646_254_990_2), (2, 0.413_603_193_7)];
-    assert_scores(&index.search(&blobs, &query, &stats, 10, None).await.unwrap(), &want);
+    assert_scores(&index.search(&blobs, &query, &stats, 10, None).await.unwrap().ranked, &want);
     assert_scores(&score_docs(&query, &stats, &PETS), &want);
 }
 
@@ -36,7 +36,7 @@ async fn a_title_term_counts_as_several_body_terms() {
     let docs = [("cat", "dog"), ("", repeated.as_str()), ("dog", "cat")];
     let (blobs, index) = text_index(&docs).await;
     let query = terms("cat");
-    let hits = index.search(&blobs, &query, &index.stats(&query), 10, None).await.unwrap();
+    let hits = index.search(&blobs, &query, &index.stats(&query), 10, None).await.unwrap().ranked;
     assert_eq!(hits.iter().map(|h| h.row).collect::<Vec<_>>(), vec![0, 1, 2]);
     assert_eq!(hits[0].score, hits[1].score, "a title is exactly a repeated body");
     assert!(hits[1].score > hits[2].score);
@@ -48,9 +48,9 @@ async fn a_repeated_query_term_weighs_more_but_is_read_once() {
     let docs = as_pairs(&docs);
     let (blobs, index) = text_index(&docs).await;
     let once = index.stats(&terms("cat"));
-    let single = index.search(&blobs, &terms("cat"), &once, 1, None).await.unwrap()[0];
+    let single = index.search(&blobs, &terms("cat"), &once, 1, None).await.unwrap().ranked[0];
     let single_bytes = blobs.calls().last().unwrap().1;
-    let twice = index.search(&blobs, &terms("cat cat"), &once, 1, None).await.unwrap()[0];
+    let twice = index.search(&blobs, &terms("cat cat"), &once, 1, None).await.unwrap().ranked[0];
     assert_eq!(blobs.calls().last().unwrap().1, single_bytes);
     assert_eq!(single.row, twice.row);
     assert!((twice.score - 2.0 * single.score).abs() < 1e-6);
@@ -64,12 +64,12 @@ async fn edge_cases_give_empty_results_without_reading() {
         let opened = blobs.calls().len();
         for (query, k) in [("", 10), ("unicorn", 10), ("the of", 10), ("cat", 0)] {
             let query = terms(query);
-            let hits = index.search(&blobs, &query, &index.stats(&query), k, None).await.unwrap();
+            let hits = index.search(&blobs, &query, &index.stats(&query), k, None).await.unwrap().ranked;
             assert!(hits.is_empty());
         }
         let cat = terms("cat");
         let none = RoaringBitmap::new();
-        assert!(index.search(&blobs, &cat, &index.stats(&cat), 5, Some(&none)).await.unwrap().is_empty());
+        assert!(index.search(&blobs, &cat, &index.stats(&cat), 5, Some(&none)).await.unwrap().ranked.is_empty());
         assert_eq!(blobs.calls().len(), opened, "nothing to find means nothing to read");
         assert_eq!(index.stats(&[]).docs, docs.len() as u64);
     }
@@ -80,7 +80,7 @@ async fn empty_documents_keep_their_row_numbers() {
     let docs = [("", ""), ("", "cat"), ("", ""), ("", "cat dog"), ("", "")];
     let (blobs, index) = text_index(&docs).await;
     let query = terms("cat");
-    let hits = index.search(&blobs, &query, &index.stats(&query), 1000, None).await.unwrap();
+    let hits = index.search(&blobs, &query, &index.stats(&query), 1000, None).await.unwrap().ranked;
     assert_eq!(hits.iter().map(|h| h.row).collect::<Vec<_>>(), vec![1, 3], "k may exceed the matches");
 }
 
@@ -104,9 +104,9 @@ async fn long_queries_keep_their_rarest_terms_everywhere() {
     let all: Vec<String> = (0..40).map(|n| format!("w{n}")).collect();
     let rarest = &all[40 - MAX_QUERY_TERMS..];
     let stats = index.stats(&all);
-    let long = index.search(&blobs, &all, &stats, 400, None).await.unwrap();
+    let long = index.search(&blobs, &all, &stats, 400, None).await.unwrap().ranked;
     let long_bytes = blobs.calls().last().unwrap().1;
-    let short = index.search(&blobs, rarest, &stats, 400, None).await.unwrap();
+    let short = index.search(&blobs, rarest, &stats, 400, None).await.unwrap().ranked;
     assert_eq!(long, short);
     assert_eq!(long_bytes, blobs.calls().last().unwrap().1, "dropped terms are not fetched");
     assert_eq!(long, exhaustive(&all, &stats, &docs, 400, |_| true), "the tail drops the same terms");
@@ -141,7 +141,7 @@ proptest! {
             let own = index.stats(&query);
             prop_assert_eq!(&own, &CorpusStats::of_docs(&query, &docs));
             let stats = own.merge(&CorpusStats { docs: extra_docs, tokens: extra_tokens, ..Default::default() });
-            let indexed = index.search(&blobs, &query, &stats, docs.len(), None).await.unwrap();
+            let indexed = index.search(&blobs, &query, &stats, docs.len(), None).await.unwrap().ranked;
             // Bit for bit, not approximately.
             prop_assert_eq!(indexed, exhaustive(&query, &stats, &docs, docs.len(), |_| true));
             Ok(())

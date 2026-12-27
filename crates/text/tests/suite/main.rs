@@ -7,4 +7,5 @@ mod filters;
 mod fusion;
 mod pruning;
 mod ranking;
+mod titles;
 mod tokenizer;

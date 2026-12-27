@@ -33,7 +33,8 @@ const QUERIES: [&str; 8] = [
      disorder: phase diagram, superfluid to Mott insulator transition and excitation spectrum",
 ];
 const RUNS: usize = 15;
-const SECTIONS: [(u32, &str); 4] = [(2, "lengths"), (3, "page index"), (4, "terms"), (5, "block info")];
+const SECTIONS: [(u32, &str); 6] =
+    [(2, "lengths"), (3, "page index"), (4, "terms"), (5, "block info"), (7, "title buckets"), (8, "titles")];
 
 struct Paper {
     title: String,
@@ -119,7 +120,7 @@ async fn arxiv_text() {
         let started = Instant::now();
         let full = exhaustive(&query, &stats, &docs, 100, |_| true);
         println!("tail scoring costs {:.1?} per document", started.elapsed() / docs.len() as u32);
-        assert_eq!(index.search(&blobs, &query, &stats, 100, None).await.unwrap(), full);
+        assert_eq!(index.search(&blobs, &query, &stats, 100, None).await.unwrap().ranked, full);
     }
 }
 

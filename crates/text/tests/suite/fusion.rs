@@ -1,4 +1,4 @@
-use coldseek_text::{TEXT_SHARE, fuse_scores};
+use coldseek_text::{TEXT_SHARE, fuse_scores, titles_first};
 use proptest::prelude::*;
 
 /// Lists that are as long as they may get, so unlisted documents may exist.
@@ -92,4 +92,21 @@ proptest! {
         let doubled: Vec<_> = text.iter().map(|(key, score)| (*key, score * 2.0)).collect();
         prop_assert_eq!(fuse_scores(&vector, &text, depth, TEXT_SHARE), fuse_scores(&vector, &doubled, depth, TEXT_SHARE));
     }
+}
+
+#[test]
+fn title_matches_come_first_and_the_rest_keeps_its_order_and_scores() {
+    let ranked = vec![("a", 0.9), ("b", 0.8), ("c", 0.7), ("d", 0.1)];
+    let titled = [("x", 30.0), ("c", 20.0)];
+    let all = titles_first(&titled, ranked.clone());
+    assert_eq!(all.iter().map(|(key, _)| *key).collect::<Vec<_>>(), ["x", "c", "a", "b", "d"]);
+    assert!(all.is_sorted_by(|a, b| a.1 > b.1), "a better place means a higher score: {all:?}");
+    assert_eq!(all[2..], [ranked[0], ranked[1], ranked[3]]);
+}
+
+#[test]
+fn without_a_title_match_nothing_changes() {
+    let ranked = vec![("a", 0.9), ("b", 0.8)];
+    assert_eq!(titles_first(&[], ranked.clone()), ranked);
+    assert_eq!(titles_first(&[("a", 2.0)], vec![]), [("a", 2.0)]);
 }

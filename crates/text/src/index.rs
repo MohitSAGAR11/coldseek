@@ -13,6 +13,7 @@ use crate::{
     codec::{Reader, corrupt},
     dict::{Dict, Place, TermInfo},
     postings::{PostingList, Segment},
+    titles::Titles,
     top_k::top_k,
 };
 
@@ -27,14 +28,27 @@ pub(crate) mod section {
     pub(crate) const BLOCKS: u32 = 5;
     /// Cold. Posting lists in term order.
     pub(crate) const POSTINGS: u32 = 6;
+    pub(crate) const TITLE_BUCKETS: u32 = 7;
+    pub(crate) const TITLES: u32 = 8;
 }
 
-/// The in-memory part of the index: the term dictionary and document lengths.
+/// What one search found, best first in both lists.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TextHits {
+    /// By BM25 alone.
+    pub ranked: Vec<ScoredRow>,
+    /// The documents whose title is the query, or most of it, with the same
+    /// scores. They may be in `ranked` as well. See `titles_first`.
+    pub titled: Vec<ScoredRow>,
+}
+
+/// The in-memory part of the index: the term dictionary, document lengths and titles.
 pub struct TextIndex {
     key: String,
     tokens: u64,
     lengths: Bytes,
     dict: Dict,
+    titles: Titles,
     postings: Range<u64>,
     hot_len: usize,
 }
@@ -60,7 +74,8 @@ impl TextIndex {
             docs,
             postings.end - postings.start,
         )?;
-        Ok(Self { key: file.key.clone(), tokens, lengths, dict, postings, hot_len: file.hot_len as usize })
+        let titles = Titles::open(hot.section(section::TITLE_BUCKETS)?, hot.section(section::TITLES)?, docs)?;
+        Ok(Self { key: file.key.clone(), tokens, lengths, dict, titles, postings, hot_len: file.hot_len as usize })
     }
 
     /// Everything this index keeps allocated, document lengths included. The
@@ -72,12 +87,13 @@ impl TextIndex {
     /// Served from the dictionary, without I/O. Terms that occur nowhere are
     /// left out.
     pub fn stats(&self, terms: &[String]) -> CorpusStats {
-        // `Dict::open` has read every entry, so `find` cannot fail here.
+        // Both tables were read in full when opened, so lookups cannot fail here.
         let frequency = |term: &String| Some((term.clone(), u64::from(self.dict.find(term).ok()??.df)));
         CorpusStats {
             docs: self.lengths.len() as u64,
             tokens: self.tokens,
             doc_freq: terms.iter().filter_map(frequency).collect(),
+            title_terms: self.titles.longest(terms).unwrap_or_default(),
         }
     }
 
@@ -93,9 +109,9 @@ impl TextIndex {
         stats: &CorpusStats,
         k: usize,
         allow: Option<&RoaringBitmap>,
-    ) -> Result<Vec<ScoredRow>> {
+    ) -> Result<TextHits> {
         if k == 0 || allow.is_some_and(RoaringBitmap::is_empty) {
-            return Ok(Vec::new());
+            return Ok(TextHits::default());
         }
         let mut found = Vec::new();
         for planned in plan_query(terms, stats) {
@@ -115,7 +131,11 @@ impl TextIndex {
             .zip(data)
             .map(|((weight, info), data)| PostingList::open(&segment, info, *weight, data))
             .collect::<Result<Vec<_>>>()?;
-        top_k(&segment, &mut lists, k, allow)
+        let ranked = top_k(&segment, &mut lists, k, allow)?;
+        let permitted = |row: &u32| allow.is_none_or(|allow| allow.contains(*row));
+        let titled: RoaringBitmap = self.titles.find(terms, stats.title_terms)?.into_iter().filter(permitted).collect();
+        let titled = if titled.is_empty() { Vec::new() } else { top_k(&segment, &mut lists, k, Some(&titled))? };
+        Ok(TextHits { ranked, titled })
     }
 
     /// The posting list of each term, verified. Empty for inline postings.
