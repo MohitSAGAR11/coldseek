@@ -281,3 +281,125 @@ async fn a_batch_stored_twice_cannot_bring_back_a_deleted_document() {
         assert!(e.get(&ns(), "doc-1").await.unwrap().is_some(), "a later batch from the same writer still counts");
     }
 }
+
+/// Seed of a vector opposite to the query's.
+const FAR: u64 = 2;
+
+fn titled(id: &str, seed: u64, title: &str, body: &str, year: i64) -> Document {
+    let attrs = Attrs::from([("year".into(), AttrValue::Int(year))]);
+    Document { id: id.into(), vector: vector(seed), title: title.into(), text: body.into(), attrs }
+}
+
+/// The paper called "Deep Learning" says it nowhere else, and its vector points
+/// away from the query's. The others are about deep learning by every other measure.
+fn papers_on_deep_learning() -> Vec<Document> {
+    let follower = |i: u64| {
+        let body = "deep learning ".repeat(3 + i as usize % 7);
+        titled(&format!("follower-{i}"), 100 + i, "Deep learning for learning", &body, 2020)
+    };
+    let filler = "a survey of representations with many layers ".repeat(8);
+    let mut docs: Vec<Document> = (0..150).map(follower).collect();
+    docs.push(titled("the-one", FAR, "Deep Learning", &filler, 2015));
+    docs
+}
+
+fn deep_learning(mode: Mode) -> SearchRequest {
+    SearchRequest {
+        mode,
+        vector: Some(vector(FAR).iter().map(|x| -x).collect()),
+        probes: Some(1000),
+        ..text("deep learning")
+    }
+}
+
+#[tokio::test]
+async fn an_exact_title_comes_first_before_and_after_indexing() {
+    let (_, e) = setup();
+    e.upsert(&ns(), papers_on_deep_learning()).await.unwrap();
+    for stage in ["tail", "segment"] {
+        for mode in [Mode::Text, Mode::Hybrid] {
+            let hits = e.search(&ns(), deep_learning(mode)).await.unwrap().hits;
+            assert_eq!(hits[0].id, "the-one", "{stage} {mode:?}");
+            assert_eq!(hits[0].text_rank, Some(1));
+            assert_eq!(hits.len(), 10);
+            assert!(hits.is_sorted_by(|a, b| a.score >= b.score), "{stage} {mode:?}");
+        }
+        let hits = e.search(&ns(), deep_learning(Mode::Vector)).await.unwrap().hits;
+        assert!(hits.iter().all(|h| h.id != "the-one"), "vector search knows nothing of titles");
+        e.compact(&ns()).await.unwrap();
+    }
+}
+
+/// The same words in another order get the same scores, but are no title.
+#[tokio::test]
+async fn an_exact_title_leaves_the_other_results_alone() {
+    let (_, e) = setup();
+    e.upsert(&ns(), papers_on_deep_learning()).await.unwrap();
+    for _ in ["tail", "segment"] {
+        for mode in [Mode::Text, Mode::Hybrid] {
+            let found = |query: &str, k| {
+                let req = SearchRequest { text: query.into(), k, ..deep_learning(mode) };
+                let e = &e;
+                async move {
+                    let hits = e.search(&ns(), req).await.unwrap().hits;
+                    hits.into_iter().map(|h| (h.id, h.score)).collect::<Vec<_>>()
+                }
+            };
+            let (title, words) = (found("deep learning", 10).await, found("learning deep", 9).await);
+            assert!(words.iter().all(|(id, _)| id != "the-one"));
+            assert_eq!(title[0].0, "the-one");
+            assert_eq!(title[1..], words, "{mode:?}");
+        }
+        e.compact(&ns()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn documents_that_share_a_title_come_first_wherever_they_are() {
+    let (_, e) = setup();
+    e.upsert(&ns(), papers_on_deep_learning()).await.unwrap();
+    e.compact(&ns()).await.unwrap();
+    e.upsert(&ns(), vec![titled("the-other", 3, "Deep learning.", "unrelated", 2021)]).await.unwrap();
+    for mode in [Mode::Text, Mode::Hybrid] {
+        let mut first = ids(&e, deep_learning(mode)).await;
+        first.truncate(2);
+        first.sort();
+        assert_eq!(first, ["the-one", "the-other"], "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_whole_title_beats_a_title_with_words_added_in_another_segment() {
+    let (_, e) = setup();
+    let part = "attention is all you need ".repeat(9);
+    e.upsert(&ns(), vec![titled("part", 1, "Attention Is All You Need", &part, 2017)]).await.unwrap();
+    e.compact(&ns()).await.unwrap();
+    let req = SearchRequest { text: "attention is all you need transformer".into(), ..deep_learning(Mode::Text) };
+    assert_eq!(ids(&e, req.clone()).await, ["part"]);
+    let whole = titled("whole", 2, "Attention is all you need, transformers", "unrelated words", 2024);
+    e.upsert(&ns(), vec![whole]).await.unwrap();
+    assert_eq!(ids(&e, req).await, ["whole", "part"]);
+}
+
+#[tokio::test]
+async fn an_exact_title_still_obeys_filters_updates_and_deletes() {
+    let (_, e) = setup();
+    e.upsert(&ns(), papers_on_deep_learning()).await.unwrap();
+    e.compact(&ns()).await.unwrap();
+    let finds = |year: i64| {
+        let filter = Some(Filter::Range { attr: "year".into(), gte: Some(year), lte: None });
+        let e = &e;
+        async move {
+            let req = SearchRequest { filter, ..deep_learning(Mode::Hybrid) };
+            ids(e, req).await.contains(&"the-one".to_owned())
+        }
+    };
+    assert!(finds(2015).await);
+    assert!(!finds(2016).await, "filtered out");
+    e.upsert(&ns(), vec![titled("the-one", FAR, "Another title", "unrelated", 2015)]).await.unwrap();
+    assert!(!finds(2015).await, "renamed");
+    e.upsert(&ns(), papers_on_deep_learning()).await.unwrap();
+    assert!(finds(2015).await, "back again");
+    e.delete(&ns(), vec!["the-one".into()]).await.unwrap();
+    assert!(!finds(2015).await, "deleted");
+}

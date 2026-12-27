@@ -11,13 +11,14 @@ mod latex;
 mod postings;
 mod stem;
 mod tail;
+mod titles;
 mod tokenize;
 mod top_k;
 
 pub use bm25::{B, K1, MAX_QUERY_TERMS, TITLE_WEIGHT};
 pub use build::build_text;
 pub use filters::{FilterIndex, build_filters};
-pub use fuse::{TEXT_SHARE, fuse_scores};
-pub use index::TextIndex;
+pub use fuse::{TEXT_SHARE, fuse_scores, titles_first};
+pub use index::{TextHits, TextIndex};
 pub use tail::{CorpusStats, score_docs};
 pub use tokenize::tokenize;

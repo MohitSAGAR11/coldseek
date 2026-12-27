@@ -4,7 +4,11 @@ use std::collections::HashMap;
 
 use coldseek_core::ScoredRow;
 
-use crate::bm25::{Scorer, encode_length, for_each_weighted_term, plan_query, to_score};
+use crate::{
+    bm25::{Scorer, encode_length, for_each_weighted_term, plan_query, to_score},
+    titles::parts,
+    tokenize,
+};
 
 /// Statistics BM25 needs, summed over all segments and the WAL tail, so scores
 /// from different segments are comparable.
@@ -14,6 +18,10 @@ pub struct CorpusStats {
     /// Sum of the document lengths, with title terms weighted as in scoring.
     pub tokens: u64,
     pub doc_freq: HashMap<String, u64>,
+    /// How many terms the longest part of the query has that is the title of a
+    /// document. Every segment looks for titles of this length only, so that a
+    /// shorter match in one cannot compete with a longer one in another.
+    pub title_terms: usize,
 }
 
 impl CorpusStats {
@@ -23,13 +31,20 @@ impl CorpusStats {
         for (term, count) in &other.doc_freq {
             *doc_freq.entry(term.clone()).or_default() += count;
         }
-        Self { docs: self.docs + other.docs, tokens: self.tokens + other.tokens, doc_freq }
+        Self {
+            docs: self.docs + other.docs,
+            tokens: self.tokens + other.tokens,
+            doc_freq,
+            title_terms: self.title_terms.max(other.title_terms),
+        }
     }
 
     /// Statistics of unindexed documents, restricted to `terms`.
     pub fn of_docs(terms: &[String], docs: &[(&str, &str)]) -> Self {
         let mut counter = TermCounter::new(terms.iter().map(String::as_str));
-        let mut stats = Self { docs: docs.len() as u64, ..Self::default() };
+        let is_title = |part: &Vec<&str>| !part.is_empty() && docs.iter().any(|(title, _)| tokenize(title) == *part);
+        let title_terms = parts(terms).into_iter().find(is_title).map_or(0, |part| part.len());
+        let mut stats = Self { docs: docs.len() as u64, title_terms, ..Self::default() };
         for doc in docs {
             stats.tokens += u64::from(counter.count(*doc));
             for (term, slot) in &counter.slots {

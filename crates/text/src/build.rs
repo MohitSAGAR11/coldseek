@@ -9,11 +9,12 @@ use crate::{
     codec::{BLOCK, Reader, put_block, put_varint},
     dict::{BlockInfo, DictWriter},
     index::section,
+    titles::{build_titles, hash_title},
 };
 
 /// Changes whenever the tokenizer or a section does. An index read with other
 /// rules than it was written with would silently miss matches.
-pub(crate) const FORMAT: u64 = 1;
+pub(crate) const FORMAT: u64 = 2;
 
 /// `(title, text)` per row, already in segment order.
 pub fn build_text(docs: &[(&str, &str)]) -> Result<BuiltFile> {
@@ -43,11 +44,14 @@ struct Inverter {
     counts: Vec<u32>,
     lengths: Vec<u8>,
     tokens: u64,
+    /// Hash and row of every title.
+    titles: Vec<(u64, u32)>,
 }
 
 impl Inverter {
     fn add(&mut self, row: u32, doc: (&str, &str)) {
-        let Self { ids, postings, counts, lengths, tokens } = self;
+        self.titles.extend(hash_title(doc.0).map(|hash| (hash, row)));
+        let Self { ids, postings, counts, lengths, tokens, .. } = self;
         let mut seen = Vec::new();
         let length = for_each_weighted_term(doc, |term, weight| {
             let id = ids.get(term).copied().unwrap_or_else(|| {
@@ -93,12 +97,15 @@ impl Inverter {
             put_varint(&mut meta, value);
         }
         let dict = dict.finish();
+        let titles = build_titles(self.titles);
         Ok(ContainerWriter::new(kind::TEXT)
             .hot(section::META, meta)
             .hot(section::LENGTHS, self.lengths)
             .hot(section::PAGE_INDEX, dict.index)
             .hot(section::PAGES, dict.pages)
             .hot(section::BLOCKS, dict.blocks)
+            .hot(section::TITLE_BUCKETS, titles.buckets)
+            .hot(section::TITLES, titles.entries)
             .cold(section::POSTINGS, cold)
             .finish())
     }
