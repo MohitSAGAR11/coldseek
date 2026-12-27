@@ -98,7 +98,7 @@ The document id is the arXiv id. The page links to `https://arxiv.org/abs/{id}`.
 `S3_REGION` (default `auto`), `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`,
 `S3_ALLOW_HTTP` (tests only), `COLDSEEK_ADMIN_TOKEN` (writes are disabled when unset),
 `COLDSEEK_MODEL_DIR`, `COLDSEEK_DIM` (default 256), `COLDSEEK_CACHE_MB` (default 128),
-`COLDSEEK_CORS_ORIGIN`, `COLDSEEK_NAMESPACE` (what the MCP tool searches, default `arxiv`),
+`COLDSEEK_CORS_ORIGIN`, `COLDSEEK_NAMESPACE` (opened at startup and searched by the MCP tool, default `arxiv`),
 `COLDSEEK_STORAGE_READS_PER_MONTH` (default 8000000, see above), `PORT` (default 8080).
 
 ## Working rules

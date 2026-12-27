@@ -27,7 +27,8 @@ pub struct Config {
     /// `None` disables every write.
     pub admin_token: Option<AdminToken>,
     pub cors_origin: Option<HeaderValue>,
-    /// The namespace the MCP tool searches, since its callers don't name one.
+    /// The namespace of the demo. The MCP tool searches it, since its callers
+    /// don't name one, and it is opened as soon as the server is ready.
     pub mcp_namespace: Namespace,
     pub limits: Limits,
 }

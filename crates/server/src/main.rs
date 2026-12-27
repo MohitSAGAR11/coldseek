@@ -1,19 +1,19 @@
 //! Process startup. The port opens first and the slow parts load behind it.
 
-use std::{error::Error, process::ExitCode, sync::Arc};
+use std::{error::Error, process::ExitCode, sync::Arc, thread::available_parallelism};
 
 use coldseek_embed::Embedder;
 use coldseek_engine::{Engine, EngineConfig};
-use coldseek_server::{AppState, Backend, Config, meter::MeteredStore, router, serve, telemetry};
+use coldseek_server::{AppState, Backend, Config, meter::MeteredStore, router, serve, startup, telemetry};
 use prometheus_client::metrics::counter::Counter;
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{net::TcpListener, runtime::Handle, task::JoinHandle};
 
 type Failure = Box<dyn Error + Send + Sync>;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     telemetry::init();
-    match run().await {
+    let runtime = startup::runtime(available_parallelism().map_or(1, usize::from));
+    match runtime.map_err(Failure::from).and_then(|runtime| runtime.block_on(run())) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(error, "stopped by an error");
@@ -30,7 +30,8 @@ async fn run() -> Result<(), Failure> {
     let state = AppState::new(&config);
     let app = router(state.clone(), &config);
     let listener = TcpListener::bind(("0.0.0.0", config.port)).await?;
-    tracing::info!(port = config.port, writes = config.admin_token.is_some(), "listening");
+    let threads = Handle::current().metrics().num_workers();
+    tracing::info!(port = config.port, writes = config.admin_token.is_some(), threads, "listening");
 
     let reads = state.metrics().storage_reads().clone();
     let loading = tokio::task::spawn_blocking(move || load(&config, reads));
@@ -46,6 +47,7 @@ async fn finish_loading(loading: JoinHandle<Result<Backend, Failure>>, state: Ap
         Ok(Ok(backend)) => {
             state.set_backend(backend);
             tracing::info!("ready");
+            startup::open_namespace(&state).await;
             std::future::pending().await
         }
         Ok(Err(error)) => error,

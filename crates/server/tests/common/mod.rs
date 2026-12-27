@@ -42,6 +42,8 @@ pub enum Behave {
     Answer,
     Fail(fn() -> Error),
     Take(Duration),
+    /// Holds its thread for this long, as scoring does.
+    Compute(Duration),
     Panic,
 }
 
@@ -57,6 +59,7 @@ pub struct FakeEngine {
     pub searches: Mutex<Vec<(Namespace, SearchRequest)>>,
     pub upserts: Mutex<Vec<Vec<Document>>>,
     pub deletes: Mutex<Vec<Vec<String>>>,
+    pub opened: Mutex<Vec<Namespace>>,
     pub cache_drops: AtomicUsize,
 }
 
@@ -68,6 +71,10 @@ impl FakeEngine {
             Behave::Fail(error) => Err(error()),
             Behave::Take(time) => {
                 tokio::time::sleep(time).await;
+                Ok(())
+            }
+            Behave::Compute(time) => {
+                std::thread::sleep(time);
                 Ok(())
             }
             Behave::Panic => panic!("{SECRET}"),
@@ -122,6 +129,7 @@ impl SearchService for FakeEngine {
         Ok(SearchResponse { hits: vec![hit()], trace: trace() })
     }
     async fn stats(&self, ns: &Namespace) -> Result<NamespaceStats> {
+        self.opened.lock().unwrap().push(ns.clone());
         self.act().await?;
         let namespace = ns.as_str().to_owned();
         Ok(NamespaceStats { namespace, documents: 3, segments: 1, wal_entries: 0, epoch: 2, dim: DIM as u32 })
@@ -183,6 +191,7 @@ pub fn starting_app(behave: Behave, adjust: impl FnOnce(&mut Config)) -> App {
         searches: Mutex::default(),
         upserts: Mutex::default(),
         deletes: Mutex::default(),
+        opened: Mutex::default(),
         cache_drops: AtomicUsize::new(0),
     });
     App { router: router(state.clone(), &config), state, engine, embedder: Arc::default() }

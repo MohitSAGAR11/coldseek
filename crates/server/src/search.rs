@@ -90,13 +90,18 @@ pub async fn stats(
     Ns(ns): Ns,
 ) -> Result<Json<NamespaceStats>, ApiError> {
     limit(&state, client, Cost::Search)?;
+    read_stats(&state, &ns).await.map(Json)
+}
+
+/// Opens the namespace if it isn't yet, and pays for what that reads.
+pub async fn read_stats(state: &AppState, ns: &Namespace) -> Result<NamespaceStats, ApiError> {
     let service = &state.backend().await.service;
-    let held = hold(&state)?;
-    let found = service.stats(&ns).await;
+    let held = hold(state)?;
+    let found = service.stats(ns).await;
     if matches!(found, Ok(_) | Err(Error::NotFound(_))) {
         held.settle_by_meter();
     }
-    Ok(Json(found?))
+    Ok(found?)
 }
 
 pub async fn run(
