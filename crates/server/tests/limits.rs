@@ -73,20 +73,6 @@ async fn cache_skipping_searches_have_a_stricter_limit() {
     assert_eq!(allowed(&app, false, |_| VISITOR.into()).await, 8);
 }
 
-#[tokio::test]
-async fn cache_skipping_searches_are_also_limited_in_total() {
-    let app = app_with(Behave::Answer, |config| config.limits.rates.fresh_total = slow(4));
-    assert_eq!(allowed(&app, true, |i| format!("203.0.113.{i}")).await, 4);
-    assert_eq!(search_from(&app, "198.51.100.7", false).await.status, StatusCode::OK);
-}
-
-#[tokio::test]
-async fn all_searches_together_are_limited_too() {
-    let app = app_with(Behave::Answer, |config| config.limits.rates.search_total = slow(6));
-    assert_eq!(allowed(&app, true, |i| format!("203.0.113.{i}")).await, 6);
-    assert_eq!(search_from(&app, "198.51.100.7", false).await.status, StatusCode::TOO_MANY_REQUESTS);
-}
-
 /// Statistics ask storage for the same things a search does.
 #[tokio::test]
 async fn statistics_count_as_searches() {
@@ -131,13 +117,7 @@ fn address(i: u32) -> ClientKey {
 }
 
 fn limiter(capacity: usize) -> RateLimiter {
-    let rates = Rates {
-        any: slow(1),
-        search: slow(2),
-        search_total: slow(1_000_000),
-        fresh: slow(1),
-        fresh_total: slow(1_000_000),
-    };
+    let rates = Rates { any: slow(1), search: slow(2), fresh: slow(1) };
     RateLimiter::new(rates, capacity)
 }
 

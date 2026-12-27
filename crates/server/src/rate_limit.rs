@@ -1,4 +1,5 @@
-//! Per-caller request limits with a hard bound on memory.
+//! Per-caller request limits with a hard bound on memory. What all callers together
+//! may cost is in `budget`.
 //!
 //! Each bucket is one timestamp: the moment it will be full again. A request
 //! pushes that moment back, and is refused if it would land too far ahead (this
@@ -25,13 +26,8 @@ pub struct Rates {
     /// Every request, including ones that fail authentication.
     pub any: Rate,
     pub search: Rate,
-    /// `search` again, summed over all callers.
-    pub search_total: Rate,
-    /// Searches that skip the cache. They cost storage requests, so they count
-    /// here as well as under `search`.
+    /// Searches that skip the cache. They count under `search` as well.
     pub fresh: Rate,
-    /// `fresh` again, summed over all callers.
-    pub fresh_total: Rate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,19 +78,11 @@ impl Buckets {
     }
 }
 
-/// The buckets that all callers share.
-#[derive(Debug, Clone, Copy)]
-struct Totals {
-    search: Instant,
-    fresh: Instant,
-}
-
 struct Table {
     clients: HashMap<ClientKey, Buckets>,
     /// Shared by callers that arrive while the table is full, so filling it up
     /// never earns anyone a fresh allowance.
     overflow: Buckets,
-    totals: Totals,
     last_sweep: Instant,
 }
 
@@ -107,12 +95,7 @@ pub struct RateLimiter {
 impl RateLimiter {
     pub fn new(rates: Rates, capacity: usize) -> Self {
         let now = Instant::now();
-        let table = Table {
-            clients: HashMap::new(),
-            overflow: Buckets::full(now),
-            totals: Totals { search: now, fresh: now },
-            last_sweep: now,
-        };
+        let table = Table { clients: HashMap::new(), overflow: Buckets::full(now), last_sweep: now };
         Self { rates, capacity, table: Mutex::new(table) }
     }
 
@@ -128,8 +111,7 @@ impl RateLimiter {
         let known = table.clients.contains_key(&client);
         let tracked = known || table.clients.len() < self.capacity;
         let old = if tracked { table.clients.get(&client).copied() } else { Some(table.overflow) };
-        let (buckets, totals) = self.spend(old.unwrap_or_else(|| Buckets::full(now)), table.totals, cost, now)?;
-        table.totals = totals;
+        let buckets = self.spend(old.unwrap_or_else(|| Buckets::full(now)), cost, now)?;
         if tracked {
             table.clients.insert(client, buckets);
         } else {
@@ -139,19 +121,14 @@ impl RateLimiter {
     }
 
     /// Every bucket has to allow the request before any of them is charged.
-    fn spend(&self, old: Buckets, totals: Totals, cost: Cost, now: Instant) -> Result<(Buckets, Totals), Duration> {
+    fn spend(&self, old: Buckets, cost: Cost, now: Instant) -> Result<Buckets, Duration> {
         let rates = &self.rates;
         if cost == Cost::Any {
-            return Ok((Buckets { any: rates.any.spend(old.any, now)?, ..old }, totals));
+            return Ok(Buckets { any: rates.any.spend(old.any, now)?, ..old });
         }
-        let buckets = Buckets { search: rates.search.spend(old.search, now)?, ..old };
-        let totals = Totals { search: rates.search_total.spend(totals.search, now)?, ..totals };
-        if cost == Cost::Search {
-            return Ok((buckets, totals));
-        }
-        let fresh = rates.fresh.spend(old.fresh, now)?;
-        let fresh_total = rates.fresh_total.spend(totals.fresh, now)?;
-        Ok((Buckets { fresh, ..buckets }, Totals { fresh: fresh_total, ..totals }))
+        let search = rates.search.spend(old.search, now)?;
+        let fresh = if cost == Cost::FreshSearch { rates.fresh.spend(old.fresh, now)? } else { old.fresh };
+        Ok(Buckets { search, fresh, ..old })
     }
 
     pub fn tracked(&self) -> usize {

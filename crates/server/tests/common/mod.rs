@@ -5,7 +5,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -25,6 +25,7 @@ use coldseek_core::{
     },
 };
 use coldseek_server::{AppState, Backend, Config, TextEmbedder, router};
+use prometheus_client::metrics::counter::Counter;
 use serde_json::Value;
 use tower::ServiceExt;
 
@@ -44,8 +45,15 @@ pub enum Behave {
     Panic,
 }
 
+/// What the fake engine's searches say they cost, and what they really read.
+pub const TRACED: u32 = 7;
+pub const METERED: u64 = 9;
+
 pub struct FakeEngine {
     behave: Behave,
+    storage_reads: Counter,
+    /// Reads per call.
+    pub metered: AtomicU64,
     pub searches: Mutex<Vec<(Namespace, SearchRequest)>>,
     pub upserts: Mutex<Vec<Vec<Document>>>,
     pub deletes: Mutex<Vec<Vec<String>>>,
@@ -54,6 +62,7 @@ pub struct FakeEngine {
 
 impl FakeEngine {
     async fn act(&self) -> Result<()> {
+        self.storage_reads.inc_by(self.metered.load(Ordering::SeqCst));
         match self.behave {
             Behave::Answer => Ok(()),
             Behave::Fail(error) => Err(error()),
@@ -86,7 +95,7 @@ fn trace() -> QueryTrace {
         trip: 1,
         stage: "codes".into(),
         key: "k".into(),
-        requests: 7,
+        requests: TRACED,
         bytes: 900,
         cache_hits: 0,
         start_us: 0,
@@ -169,6 +178,8 @@ pub fn starting_app(behave: Behave, adjust: impl FnOnce(&mut Config)) -> App {
     let state = AppState::new(&config);
     let engine = Arc::new(FakeEngine {
         behave,
+        storage_reads: state.metrics().storage_reads().clone(),
+        metered: AtomicU64::new(METERED),
         searches: Mutex::default(),
         upserts: Mutex::default(),
         deletes: Mutex::default(),

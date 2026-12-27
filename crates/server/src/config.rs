@@ -7,6 +7,7 @@ use coldseek_core::keys::Namespace;
 
 use crate::{
     auth::{AdminToken, MIN_TOKEN_BYTES},
+    budget::MIN_READS_PER_MONTH,
     rate_limit::{Rate, Rates},
 };
 
@@ -44,6 +45,8 @@ pub struct Limits {
     pub request_timeout: Duration,
     pub write_timeout: Duration,
     pub rates: Rates,
+    /// What anonymous callers may make storage do. See `budget`.
+    pub storage_reads_per_month: u64,
     /// How many callers the rate limiter remembers.
     pub tracked_clients: usize,
 }
@@ -64,14 +67,10 @@ impl Default for Limits {
                 any: Rate { burst: 60, per_minute: 300 },
                 search: Rate { burst: 20, per_minute: 30 },
                 fresh: Rate { burst: 5, per_minute: 6 },
-                // The totals bound the storage bill, which many addresses could
-                // otherwise run up together. Even a warm search asks storage
-                // whether anything changed: 4 reads, so 50 a minute is at most
-                // 8.6 million a month. Cloudflare R2 gives 10 million for free,
-                // and what is left covers searches that also have to load data.
-                search_total: Rate { burst: 300, per_minute: 50 },
-                fresh_total: Rate { burst: 60, per_minute: 3 },
             },
+            // Cloudflare R2 gives 10 million a month for free. The rest is for
+            // writes, compaction and restarts that aren't caused by sleeping.
+            storage_reads_per_month: 8_000_000,
             tracked_clients: 20_000,
         }
     }
@@ -96,7 +95,7 @@ impl Config {
             admin_token: get("COLDSEEK_ADMIN_TOKEN").map(|token| admin_token(&token)).transpose()?,
             cors_origin: get("COLDSEEK_CORS_ORIGIN").map(|origin| cors_origin(&origin)).transpose()?,
             mcp_namespace: Namespace::new(&namespace).map_err(|e| invalid("COLDSEEK_NAMESPACE", e.to_string()))?,
-            limits: Limits::default(),
+            limits: Limits { storage_reads_per_month: storage_reads(get)?, ..Limits::default() },
         })
     }
 }
@@ -111,6 +110,15 @@ fn number<T: std::str::FromStr>(
     default: T,
 ) -> Result<T, ConfigError> {
     get(name).map_or(Ok(default), |text| text.trim().parse().map_err(|_| invalid(name, "not a valid number")))
+}
+
+fn storage_reads(get: impl Fn(&'static str) -> Option<String>) -> Result<u64, ConfigError> {
+    const NAME: &str = "COLDSEEK_STORAGE_READS_PER_MONTH";
+    let reads = number(get, NAME, Limits::default().storage_reads_per_month)?;
+    if reads < MIN_READS_PER_MONTH {
+        return Err(invalid(NAME, format!("must be at least {MIN_READS_PER_MONTH}, or no search could ever run")));
+    }
+    Ok(reads)
 }
 
 /// The value itself stays out of the error, which ends up in the log.

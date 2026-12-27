@@ -8,6 +8,7 @@ use tokio::sync::{Semaphore, SetOnce};
 
 use crate::{
     auth::AdminToken,
+    budget::StorageBudget,
     config::{Config, Limits},
     metrics::Metrics,
     rate_limit::RateLimiter,
@@ -45,6 +46,7 @@ struct Shared {
     mcp_namespace: Namespace,
     limits: Limits,
     limiter: RateLimiter,
+    budget: Arc<StorageBudget>,
     search_slots: Arc<Semaphore>,
     write_slots: Arc<Semaphore>,
     metrics: Metrics,
@@ -53,6 +55,7 @@ struct Shared {
 impl AppState {
     pub fn new(config: &Config) -> Self {
         let limits = config.limits.clone();
+        let metrics = Metrics::new();
         Self(Arc::new(Shared {
             backend: SetOnce::new(),
             admin_token: config.admin_token.clone(),
@@ -60,7 +63,8 @@ impl AppState {
             limiter: RateLimiter::new(limits.rates.clone(), limits.tracked_clients),
             search_slots: Arc::new(Semaphore::new(limits.concurrent_searches)),
             write_slots: Arc::new(Semaphore::new(limits.concurrent_writes)),
-            metrics: Metrics::new(),
+            budget: Arc::new(StorageBudget::new(limits.storage_reads_per_month, metrics.storage_reads().clone())),
+            metrics,
             limits,
         }))
     }
@@ -89,6 +93,9 @@ impl AppState {
     }
     pub fn limiter(&self) -> &RateLimiter {
         &self.0.limiter
+    }
+    pub fn budget(&self) -> &Arc<StorageBudget> {
+        &self.0.budget
     }
     pub fn search_slots(&self) -> &Arc<Semaphore> {
         &self.0.search_slots

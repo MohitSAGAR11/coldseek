@@ -4,7 +4,8 @@ use std::{error::Error, process::ExitCode, sync::Arc};
 
 use coldseek_embed::Embedder;
 use coldseek_engine::{Engine, EngineConfig};
-use coldseek_server::{AppState, Backend, Config, router, serve, telemetry};
+use coldseek_server::{AppState, Backend, Config, meter::MeteredStore, router, serve, telemetry};
+use prometheus_client::metrics::counter::Counter;
 use tokio::{net::TcpListener, task::JoinHandle};
 
 type Failure = Box<dyn Error + Send + Sync>;
@@ -31,7 +32,8 @@ async fn run() -> Result<(), Failure> {
     let listener = TcpListener::bind(("0.0.0.0", config.port)).await?;
     tracing::info!(port = config.port, writes = config.admin_token.is_some(), "listening");
 
-    let loading = tokio::task::spawn_blocking(move || load(&config));
+    let reads = state.metrics().storage_reads().clone();
+    let loading = tokio::task::spawn_blocking(move || load(&config, reads));
     tokio::select! {
         result = serve::serve(listener, app, stop, serve::DRAIN_TIME) => Ok(result?),
         error = finish_loading(loading, state) => Err(error),
@@ -51,9 +53,9 @@ async fn finish_loading(loading: JoinHandle<Result<Backend, Failure>>, state: Ap
     }
 }
 
-fn load(config: &Config) -> Result<Backend, Failure> {
+fn load(config: &Config, reads: Counter) -> Result<Backend, Failure> {
     let embedder = Embedder::load(&config.model_dir, config.dim)?;
-    let store = coldseek_storage::store_from_env()?;
+    let store = Arc::new(MeteredStore::new(coldseek_storage::store_from_env()?, reads));
     let engine =
         Engine::new(store, EngineConfig { dim: config.dim, cache_bytes: config.cache_bytes, ..Default::default() });
     Ok(Backend { service: Arc::new(engine), embedder: Arc::new(embedder) })

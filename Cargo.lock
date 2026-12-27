@@ -492,6 +492,8 @@ dependencies = [
  "coldseek-embed",
  "coldseek-engine",
  "coldseek-storage",
+ "futures",
+ "object_store",
  "prometheus-client",
  "rmcp",
  "serde",
