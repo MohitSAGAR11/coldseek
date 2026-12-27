@@ -10,7 +10,7 @@ use futures::future::{Either, join_all, select};
 
 use crate::{
     checker::{Verdict, check, culprit},
-    finish,
+    finish::{self, Litter},
     history::{History, Reply},
     logs::Collector,
     plan::Plan,
@@ -36,6 +36,8 @@ pub struct Totals {
     pub crashes: u64,
     pub manifests: u64,
     pub orphans: u64,
+    /// Seeds in which nothing excuses an orphan, so that one is a failure.
+    pub tidy: u64,
 }
 
 impl AddAssign for Totals {
@@ -47,6 +49,7 @@ impl AddAssign for Totals {
         self.crashes += o.crashes;
         self.manifests += o.manifests;
         self.orphans += o.orphans;
+        self.tidy += o.tidy;
     }
 }
 
@@ -144,16 +147,16 @@ fn simulate(seed: u64, options: Options) -> Outcome {
             drop(finished);
         }
         // Some runs end with every server dead, the others just go quiet.
-        if seed % 2 == 0 {
+        if seed % 2 == 0 && !cluster.plan.calm {
             (0..cluster.plan.servers.len()).for_each(|i| cluster.crash(i));
         }
         tokio::time::sleep(DRAIN).await;
         let finished = finish::finish(&cluster, seed).await;
-        judge(seed, options, &world, finished, finish::orphans(&world).await)
+        judge(seed, options, &world, finished, finish::litter(&cluster, seed).await)
     })
 }
 
-fn judge(seed: u64, options: Options, world: &World, finished: Vec<String>, orphans: usize) -> Outcome {
+fn judge(seed: u64, options: Options, world: &World, finished: Vec<String>, litter: Litter) -> Outcome {
     let mut log = world.log();
     let history = std::mem::take(&mut log.history);
     let verdict = check(&history);
@@ -163,14 +166,17 @@ fn judge(seed: u64, options: Options, world: &World, finished: Vec<String>, orph
     }
     problems.append(&mut log.replies);
     problems.extend(finished);
+    let tidy = !history.excuses_orphans();
     if !options.clients_only {
         problems.append(&mut log.protocol);
+        problems.extend(litter.problems);
+        problems.extend(litter.orphans.iter().filter(|_| tidy).map(|key| format!("nobody will ever delete {key}")));
     }
-    let totals = totals(&history, orphans);
+    let totals = totals(&history, litter.orphans.len(), tidy);
     Outcome { seed, problems, undecided: verdict == Verdict::Undecided, history, totals }
 }
 
-fn totals(history: &History, orphans: usize) -> Totals {
+fn totals(history: &History, orphans: usize, tidy: bool) -> Totals {
     let count = |keep: &dyn Fn(&crate::history::Op) -> bool| history.ops.iter().filter(|op| keep(op)).count() as u64;
     let noted = |text: &str| history.notes.iter().filter(|n| n.text.contains(text)).count() as u64;
     Totals {
@@ -181,5 +187,6 @@ fn totals(history: &History, orphans: usize) -> Totals {
         crashes: noted(" crashed"),
         manifests: noted(" published epoch"),
         orphans: orphans as u64,
+        tidy: u64::from(tidy),
     }
 }

@@ -36,13 +36,13 @@ struct Plan<'a> {
 
 pub async fn compact(state: &Arc<NamespaceState>) -> Result<CompactReport> {
     let _one_at_a_time = state.compacting.lock().await;
+    let writes_seen = state.unindexed.load(Relaxed);
     let snap = state.latest().await?;
     let plan = plan(&snap, state);
     if snap.entries.is_empty() && plan.merge.is_empty() {
         return Ok(CompactReport::default());
     }
 
-    let writes_seen = state.unindexed.load(Relaxed);
     let docs = match gather(state, &snap, &plan).await {
         Ok(docs) => docs,
         Err(e) => return Err(state.explain_missing(e, snap.manifest.epoch).await),
