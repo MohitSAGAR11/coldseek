@@ -100,6 +100,13 @@ impl Cluster {
         server.crash.happen();
     }
 
+    /// Gives every server that is still up a perfect connection.
+    pub fn heal(&self) -> Vec<Server> {
+        let up: Vec<Server> = locked(&self.up).iter().flatten().cloned().collect();
+        up.iter().for_each(|server| server.store.heal());
+        up
+    }
+
     fn any_up(&self, rng: &mut StdRng) -> Option<Server> {
         locked(&self.up).iter().flatten().choose(rng).cloned()
     }

@@ -2,6 +2,8 @@
 
 use coldseek_sim::{Options, run};
 
+/// Includes seed 57, which found that a file replaced during a read was reported
+/// to clients as "not found".
 const SEEDS: u64 = 300;
 const THREADS: u64 = 4;
 

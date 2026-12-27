@@ -33,6 +33,7 @@ pub use compact::CompactReport;
 pub use docstore::StoredDoc;
 pub use env::Env;
 use namespace::NamespaceState;
+pub use search::FUSION_DEPTH;
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {

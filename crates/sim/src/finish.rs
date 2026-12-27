@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use coldseek_core::service::SearchService;
 
@@ -34,6 +35,13 @@ pub async fn finish(cluster: &Cluster, seed: u64) -> Vec<String> {
             if after != before {
                 wrong.push(format!("compacting changed the documents from {before:?} to {after:?}"));
             }
+        }
+    }
+    // Whatever these went through, and however far they fell behind, they recover.
+    for server in cluster.heal() {
+        let after = agreed(cluster, &server, "on a server that was there all along", &mut wrong).await;
+        if after != before {
+            wrong.push(format!("server {} has {after:?} instead of {before:?}", server.number));
         }
     }
     match first.engine.stats(&cluster.world.ns).await {
@@ -108,16 +116,44 @@ async fn leftovers(world: &Arc<World>) -> Vec<String> {
     wrong
 }
 
-/// Objects no manifest will ever name again. They cost storage, nothing else.
-pub async fn orphans(world: &World) -> usize {
-    let Some(manifest) = world.manifest() else { return 0 };
-    let used: BTreeSet<String> = manifest
+/// What was left in the bucket for no reason. It costs storage, nothing else.
+#[derive(Default)]
+pub struct Litter {
+    pub problems: Vec<String>,
+    /// Segment files that no manifest will ever name again.
+    pub orphans: Vec<String>,
+}
+
+/// Compacts once more, by a server that keeps nothing back, and looks for what
+/// should be gone now.
+pub async fn litter(cluster: &Cluster, seed: u64) -> Litter {
+    let (world, mut plan) = (&cluster.world, cluster.plan.clone());
+    let Some(before) = world.manifest() else { return Litter::default() };
+    (plan.engine.retire_grace, plan.engine.wal_keep) = (Duration::ZERO, 0);
+    let engine = healthy(world, &plan, 93, !seed).engine;
+    // Without anything new to index, compacting would do nothing at all.
+    let swept = async {
+        engine.delete(&world.ns, vec!["nobody".into()]).await?;
+        engine.compact(&world.ns).await
+    };
+    if let Err(e) = swept.await {
+        return Litter { problems: vec![format!("the last compaction failed: {e}")], orphans: vec![] };
+    }
+    let Some(after) = world.manifest() else { return Litter::default() };
+    let objects: BTreeSet<String> = world.listing().await.into_iter().map(|(key, _)| key).collect();
+    let retired = before.retired.iter().filter(|r| objects.contains(&r.key));
+    let log = objects.iter().filter(|key| world.position(key).is_some_and(|seq| seq < after.wal_floor));
+    let problems = retired
+        .map(|r| format!("{} was retired, but never deleted", r.key))
+        .chain(log.map(|key| format!("{key} is below the floor {}, but was never deleted", after.wal_floor)))
+        .collect();
+    let named: BTreeSet<String> = after
         .segments
         .iter()
         .flat_map(files)
         .map(|(key, _)| key)
-        .chain(manifest.retired.iter().map(|r| r.key.clone()))
+        .chain(before.retired.into_iter().chain(after.retired).map(|r| r.key))
         .collect();
-    let segments = |key: &String| key.contains("/segments/") && !used.contains(key);
-    world.listing().await.into_iter().filter(|(key, _)| segments(key)).count()
+    let orphans = objects.into_iter().filter(|key| key.contains("/segments/") && !named.contains(key)).collect();
+    Litter { problems, orphans }
 }

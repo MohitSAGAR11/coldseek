@@ -8,6 +8,7 @@ mod compare;
 mod corpus;
 mod embed;
 mod filters;
+mod judged;
 mod latency;
 mod load;
 mod prepare;
@@ -43,6 +44,8 @@ enum Command {
     Latency(latency::Args),
     /// Search for papers by a sentence from their abstract
     Quality(quality::Args),
+    /// Search collections with relevance judgements, in the BEIR layout
+    Judged(judged::Args),
     /// Run the same queries in Qdrant and pgvector, using Docker
     Compare(compare::Args),
 }
@@ -56,6 +59,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Recall(args) => recall::run(&args).await,
         Command::Latency(args) => latency::run(&args).await,
         Command::Quality(args) => quality::run(&args).await,
+        Command::Judged(args) => judged::run(&args).await,
         Command::Compare(args) => compare::run(&args).await,
     }
 }

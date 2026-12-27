@@ -39,9 +39,11 @@ pub struct FaultStore {
     plan: Arc<FaultPlan>,
     rng: Arc<Mutex<StdRng>>,
     killed: Arc<AtomicBool>,
+    healed: Arc<AtomicBool>,
 }
 
 /// What will happen to one call.
+#[derive(Default)]
 struct Fate {
     before: Duration,
     after: Duration,
@@ -53,7 +55,7 @@ struct Fate {
 impl FaultStore {
     pub fn new(inner: Arc<dyn ObjectStore>, plan: FaultPlan) -> Self {
         let rng = Arc::new(Mutex::new(StdRng::seed_from_u64(plan.seed)));
-        Self { inner, plan: Arc::new(plan), rng, killed: Arc::default() }
+        Self { inner, plan: Arc::new(plan), rng, killed: Arc::default(), healed: Arc::default() }
     }
 
     /// After this, every call fails, as if the process lost its network. A write
@@ -62,8 +64,16 @@ impl FaultStore {
         self.killed.store(true, SeqCst);
     }
 
+    /// From now on every call succeeds at once.
+    pub fn heal(&self) {
+        self.healed.store(true, SeqCst);
+    }
+
     /// Always draws the same number of values, whatever the plan says.
     fn fate(&self) -> Fate {
+        if self.healed.load(SeqCst) {
+            return Fate::default();
+        }
         let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
         let mut hit = |p: f64| rng.random::<f64>() < p;
         let (throttled, fail_before, fail_after) =

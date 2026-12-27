@@ -416,6 +416,7 @@ dependencies = [
  "coldseek-embed",
  "coldseek-engine",
  "coldseek-storage",
+ "coldseek-text",
  "coldseek-vector",
  "futures",
  "object_store",
