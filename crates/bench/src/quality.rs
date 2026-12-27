@@ -171,7 +171,7 @@ fn score(mode: Mode, ranks: &[Option<usize>]) -> Quality {
     Quality {
         mode,
         queries: ranks.len(),
-        mrr_at_10: share(found().map(|r| 1.0 / *r as f64).sum()),
+        mrr_at_10: share(found().fold(0.0, |sum, r| sum + 1.0 / *r as f64)),
         hit_at_1: share(found().filter(|r| **r == 1).count() as f64),
         hit_at_10: share(found().count() as f64),
     }
@@ -197,6 +197,8 @@ mod tests {
         let q = score(Mode::Text, &[Some(1), Some(4), None, Some(2)]);
         assert_eq!((q.mrr_at_10, q.hit_at_1, q.hit_at_10), ((1.0 + 0.25 + 0.5) / 4.0, 0.25, 0.75));
         assert_eq!(score(Mode::Text, &[]).mrr_at_10, 0.0);
+        // `sum` of no floats is -0.0, which looks wrong in a report.
+        assert!(score(Mode::Text, &[None]).mrr_at_10.is_sign_positive());
     }
 
     #[test]
