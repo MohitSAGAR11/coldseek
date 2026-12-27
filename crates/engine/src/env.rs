@@ -55,3 +55,16 @@ impl Env {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn heavy_work_leaves_the_runtime_thread_unless_simulated() {
+        let here = std::thread::current().id();
+        let where_run = |env: Env| async move { env.off_thread(|| Ok(std::thread::current().id())).await.unwrap() };
+        assert_ne!(where_run(Env::default()).await, here);
+        assert_eq!(where_run(Env::simulated(1, 0)).await, here);
+    }
+}

@@ -16,8 +16,7 @@ mod tail_text;
 
 use std::{
     collections::HashMap,
-    ops::Deref,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering},
     time::Duration,
 };
 
@@ -45,6 +44,9 @@ pub struct EngineConfig {
     pub wal: WalConfig,
     /// Compact in the background after this many WAL entries. `None` disables it.
     pub compact_after: Option<u64>,
+    /// Or after this many documents, since one entry can hold a thousand. Until
+    /// then every search scans them one by one.
+    pub compact_after_docs: u64,
     /// Segments up to this size are merged once there are `merge_fanin` of them.
     pub merge_max_rows: u32,
     pub merge_fanin: usize,
@@ -65,6 +67,7 @@ impl Default for EngineConfig {
             rerank: 10,
             wal: WalConfig::default(),
             compact_after: Some(32),
+            compact_after_docs: 4_000,
             merge_max_rows: 20_000,
             merge_fanin: 6,
             retire_grace: Duration::from_secs(15 * 60),
@@ -87,35 +90,6 @@ fn lock(namespaces: &Namespaces) -> MutexGuard<'_, HashMap<Namespace, Arc<Namesp
     namespaces.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Forgets the namespace when the last request for it ends, unless it turned out
-/// to exist. Otherwise requests for made-up names could fill the memory, even
-/// ones that are cancelled.
-struct InUse<'a> {
-    /// `None` only while dropping.
-    state: Option<Arc<NamespaceState>>,
-    namespaces: &'a Namespaces,
-}
-
-impl Deref for InUse<'_> {
-    type Target = Arc<NamespaceState>;
-    fn deref(&self) -> &Self::Target {
-        self.state.as_ref().expect("held until dropped")
-    }
-}
-
-impl Drop for InUse<'_> {
-    fn drop(&mut self) {
-        let Some(state) = self.state.take().filter(|s| !s.exists()) else { return };
-        let mut open = lock(self.namespaces);
-        // Clones are made and released under this lock, so of several requests
-        // ending together exactly one finds only the map's clone and its own.
-        if Arc::strong_count(&state) == 2 {
-            open.remove(&state.ns);
-        }
-        drop(state);
-    }
-}
-
 impl Engine {
     pub fn new(store: Arc<dyn ObjectStore>, cfg: EngineConfig) -> Self {
         Self::with_env(store, cfg, Env::default())
@@ -135,11 +109,22 @@ impl Engine {
         }
         let dim = self.cfg.dim;
         let docs = docs.into_iter().map(|d| d.validated(dim)).collect::<Result<Vec<_>>>()?;
-        let keep_raw = docs.len() as u64 <= u64::from(self.cfg.merge_max_rows);
+        let keep_raw = docs.len() as u64 <= compact::mergeable(&self.cfg);
         let built = compact::build_off_thread(&self.env, docs, dim, keep_raw).await?;
-        let meta = segment::upload(&self.store, ns, self.env.random_id(), built).await?;
+        let mut uploaded = Vec::new();
+        let meta = match segment::upload(&self.store, ns, self.env.random_id(), built, &mut uploaded).await {
+            Ok(meta) => meta,
+            Err(e) => {
+                objects::delete_all(&self.store, uploaded).await;
+                return Err(e);
+            }
+        };
         let manifest = Manifest { segments: vec![meta], ..Manifest::empty(dim as u32) };
-        state.manifests.create(&manifest).await.map(|_| ())
+        let created = state.manifests.create(&manifest).await;
+        if let Err(Error::Conflict(_)) = &created {
+            compact::discard_unreferenced(&state, uploaded).await;
+        }
+        created.map(|_| ())
     }
 
     /// Indexes everything written so far. Also runs by itself, see `compact_after`.
@@ -156,8 +141,12 @@ impl Engine {
         }
         for s in &snap.segments {
             if let Some(row) = s.open.docs.row_of(id).filter(|row| !s.dead.contains(*row)) {
-                let found = s.open.docs.fetch(&self.cache.reader(false), &[row]).await;
-                return Ok(found.map_err(namespace::replaced)?.pop());
+                let found = match s.open.docs.fetch(&self.cache.reader(false), &[row]).await {
+                    Ok(mut found) => found.pop(),
+                    Err(e) => return Err(state.explain_missing(e, snap.manifest.epoch).await),
+                };
+                // Rows are looked up by a hash of the id.
+                return Ok(found.filter(|d| d.id == id));
             }
         }
         Ok(None)
@@ -181,15 +170,23 @@ impl Engine {
 
     /// The shared state of a namespace, whether or not that exists. Concurrent
     /// first requests must share one, or each would load every index.
-    fn state(&self, ns: &Namespace) -> InUse<'_> {
+    ///
+    /// A new name takes the place of those that turned out not to exist and that
+    /// no request uses any more, so made-up names can't fill the memory.
+    fn state(&self, ns: &Namespace) -> Arc<NamespaceState> {
         let mut open = lock(&self.namespaces);
-        let state = open.entry(ns.clone()).or_insert_with(|| self.fresh_state(ns)).clone();
-        InUse { state: Some(state), namespaces: &self.namespaces }
+        if let Some(state) = open.get(ns) {
+            return state.clone();
+        }
+        open.retain(|_, state| state.exists() || Arc::strong_count(state) > 1);
+        open.entry(ns.clone()).or_insert_with(|| self.fresh_state(ns)).clone()
     }
 
     fn maybe_compact(&self, state: &Arc<NamespaceState>, seq: u64) {
         let indexed = state.cached().map_or(0, |s| s.manifest.wal_indexed);
-        let due = self.cfg.compact_after.is_some_and(|n| seq.saturating_sub(indexed) >= n);
+        let documents = state.unindexed.load(Ordering::Relaxed);
+        let due = |n| seq.saturating_sub(indexed) >= n || documents >= self.cfg.compact_after_docs;
+        let due = self.cfg.compact_after.is_some_and(due);
         if due && state.compacting.try_lock().is_ok() {
             compact::spawn(state.clone());
         }
@@ -251,11 +248,11 @@ mod tests {
             assert!(matches!(e.stats(&ns).await, Err(Error::NotFound(_))));
             assert!(matches!(e.delete(&ns, vec!["x".into()]).await, Err(Error::NotFound(_))));
         }
-        assert_eq!(lock(&e.namespaces).len(), 0);
+        assert_eq!(lock(&e.namespaces).len(), 1, "only the last one asked for");
 
         let gone = Namespace::new("asked-for-by-many").unwrap();
         futures::future::join_all((0..20).map(|_| e.stats(&gone))).await;
-        assert_eq!(lock(&e.namespaces).len(), 0);
+        assert_eq!(lock(&e.namespaces).len(), 1);
 
         let ns = Namespace::new("real").unwrap();
         let doc = Document {
