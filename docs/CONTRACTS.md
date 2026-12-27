@@ -43,6 +43,36 @@ documents. The freshness check runs beside it and takes 2 (manifest and log toge
 then the manifest again), so a query answered from the cache still waits for 2 steps and
 costs 4 requests. If something changed, the search runs again after the check.
 
+## Storage budget
+
+The demo must cost nothing, and Cloudflare R2 gives 10 million reads a month for free.
+The server lets anonymous callers use 8 million of them, through searches, the MCP tool
+and `stats`. That is a budget in storage requests, not searches: on 100,000 papers a
+repeated search makes 4, a typical cold one about 64, and the most expensive that the
+limits allow made 196.
+
+- It refills at 179 requests a minute (8 million over 31 days) and holds at most 1,792,
+  which is 10 minutes' worth.
+- A finished search is charged what its trace says. `stats`, opening `COLDSEEK_NAMESPACE`
+  at startup, and searches for a namespace that doesn't exist have no trace, so they are
+  charged what the store saw being read meanwhile. A call that fails, times out or loses
+  its caller is charged that or 200, whichever is more.
+- A running call holds 200 until its cost is known. One that costs more puts the budget
+  in debt, and the next caller waits until that is earned back.
+- When fewer than 200 are left the reply is 429 `budget_used_up` with `Retry-After`.
+- It is kept in memory, so a restart fills it up. The free plan restarts the server only
+  after 15 minutes without a request, which is longer than a full budget takes to earn,
+  so sleeping and waking never adds to the total.
+
+**Worst case for a 31-day month: 8 million, plus 1,792 for every deploy, crash or other
+restart that isn't caused by sleeping.** The 2 million left over cover about 1,100 of
+those. They also have to cover what the budget doesn't see: the owner's writes and
+compaction, retries inside the S3 client, and other programs that use the bucket, such as
+the bulk loader. A second server would have a second budget.
+
+`/metrics` shows `coldseek_storage_budget_available`, and `coldseek_storage_reads_total`
+counts every read the process made, to compare with Cloudflare's own number.
+
 ## HTTP API
 
 | Method and path | Auth | Body and reply |
@@ -68,7 +98,8 @@ The document id is the arXiv id. The page links to `https://arxiv.org/abs/{id}`.
 `S3_REGION` (default `auto`), `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`,
 `S3_ALLOW_HTTP` (tests only), `COLDSEEK_ADMIN_TOKEN` (writes are disabled when unset),
 `COLDSEEK_MODEL_DIR`, `COLDSEEK_DIM` (default 256), `COLDSEEK_CACHE_MB` (default 128),
-`COLDSEEK_CORS_ORIGIN`, `PORT` (default 8080).
+`COLDSEEK_CORS_ORIGIN`, `COLDSEEK_NAMESPACE` (opened at startup and searched by the MCP tool, default `arxiv`),
+`COLDSEEK_STORAGE_READS_PER_MONTH` (default 8000000, see above), `PORT` (default 8080).
 
 ## Working rules
 

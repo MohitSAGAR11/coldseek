@@ -15,7 +15,7 @@ use prometheus_client::{
     registry::{Registry, Unit},
 };
 
-use crate::{error::ApiError, rate_limit::Cost, state::AppState};
+use crate::{error::ApiError, state::AppState};
 
 const CONTENT_TYPE: &str = "application/openmetrics-text; version=1.0.0; charset=utf-8";
 /// Seconds. A warm query takes milliseconds, a cold one several round trips.
@@ -53,6 +53,8 @@ pub struct Metrics {
     shed: Counter,
     storage_requests: Counter,
     storage_bytes: Counter,
+    storage_reads: Counter,
+    budget: Gauge,
     resident: Gauge<u64, AtomicU64>,
 }
 
@@ -70,6 +72,8 @@ impl Metrics {
             shed: Counter::default(),
             storage_requests: Counter::default(),
             storage_bytes: Counter::default(),
+            storage_reads: Counter::default(),
+            budget: Gauge::default(),
             resident: Gauge::default(),
             registry: Registry::default(),
         };
@@ -82,6 +86,10 @@ impl Metrics {
         registry.register("storage_requests", help, metrics.storage_requests.clone());
         let help = "Bytes searches fetched from the object store";
         registry.register_with_unit("storage_fetched", help, Unit::Bytes, metrics.storage_bytes.clone());
+        let help = "Objects and ranges read from the object store, for any reason";
+        registry.register("storage_reads", help, metrics.storage_reads.clone());
+        let help = "Storage requests that searches may still make right now, below 0 while in debt";
+        registry.register("storage_budget_available", help, metrics.budget.clone());
         let help = "Resident memory, 0 where the system doesn't report it";
         registry.register_with_unit("process_resident_memory", help, Unit::Bytes, metrics.resident.clone());
         Self { registry, ..metrics }
@@ -106,24 +114,35 @@ impl Metrics {
     }
 
     pub fn storage(&self, trace: &QueryTrace) {
-        self.storage_requests.inc_by(trace.reads.iter().map(|read| u64::from(read.requests)).sum());
+        self.storage_requests.inc_by(requests(trace));
         self.storage_bytes.inc_by(trace.bytes_fetched);
     }
 
-    pub fn rate_limited(&self, cost: Cost) {
-        self.rate_limited.get_or_create(&LimitLabels { limit: cost.as_str() }).inc();
+    pub fn rate_limited(&self, limit: &'static str) {
+        self.rate_limited.get_or_create(&LimitLabels { limit }).inc();
+    }
+
+    /// Shared with the store that counts into it.
+    pub fn storage_reads(&self) -> &Counter {
+        &self.storage_reads
     }
 
     pub fn shed(&self) {
         self.shed.inc();
     }
 
-    fn render(&self) -> Result<String, fmt::Error> {
+    fn render(&self, budget: i64) -> Result<String, fmt::Error> {
+        self.budget.set(budget);
         self.resident.set(resident_bytes().unwrap_or_default());
         let mut text = String::new();
         encode(&mut text, &self.registry)?;
         Ok(text)
     }
+}
+
+/// What a search cost, in requests to the object store.
+pub fn requests(trace: &QueryTrace) -> u64 {
+    trace.reads.iter().map(|read| u64::from(read.requests)).sum()
 }
 
 impl Default for Metrics {
@@ -152,7 +171,7 @@ fn resident_bytes() -> Option<u64> {
 }
 
 pub async fn handle(State(state): State<AppState>) -> Response {
-    match state.metrics().render() {
+    match state.metrics().render(state.budget().available()) {
         Ok(text) => ([(header::CONTENT_TYPE, CONTENT_TYPE)], text).into_response(),
         Err(error) => {
             tracing::error!(%error, "metrics could not be encoded");

@@ -15,11 +15,12 @@ use coldseek_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    budget::Reservation,
     client_ip::ClientKey,
     config::Limits,
     error::ApiError,
     extract::{ApiJson, Ns},
-    metrics::SearchOutcome,
+    metrics::{SearchOutcome, requests},
     rate_limit::Cost,
     state::{AppState, TextEmbedder},
 };
@@ -82,14 +83,25 @@ pub async fn handle(
     run(&state, client, &ns, params).await.map(Json)
 }
 
-/// Asks storage for the same things a search does, so it counts as one.
+/// Asks storage whether anything changed, as a search does, so it counts as one.
 pub async fn stats(
     State(state): State<AppState>,
     Extension(client): Extension<ClientKey>,
     Ns(ns): Ns,
 ) -> Result<Json<NamespaceStats>, ApiError> {
     limit(&state, client, Cost::Search)?;
-    Ok(Json(state.backend().await.service.stats(&ns).await?))
+    read_stats(&state, &ns).await.map(Json)
+}
+
+/// Opens the namespace if it isn't yet, and pays for what that reads.
+pub async fn read_stats(state: &AppState, ns: &Namespace) -> Result<NamespaceStats, ApiError> {
+    let service = &state.backend().await.service;
+    let held = hold(state)?;
+    let found = service.stats(ns).await;
+    if matches!(found, Ok(_) | Err(Error::NotFound(_))) {
+        held.settle_by_meter();
+    }
+    Ok(found?)
 }
 
 pub async fn run(
@@ -131,8 +143,17 @@ pub async fn run(
 
 pub fn limit(state: &AppState, client: ClientKey, cost: Cost) -> Result<(), ApiError> {
     state.limiter().check(client, cost).map_err(|wait| {
-        state.metrics().rate_limited(cost);
+        state.metrics().rate_limited(cost.as_str());
         ApiError::rate_limited(wait)
+    })
+}
+
+/// Holds a share of the storage budget until the call it is for is paid for.
+/// Dropped unpaid, it is charged for the worst.
+fn hold(state: &AppState) -> Result<Reservation, ApiError> {
+    state.budget().reserve().map_err(|wait| {
+        state.metrics().rate_limited("storage_budget");
+        ApiError::budget_used_up(wait)
     })
 }
 
@@ -156,8 +177,15 @@ async fn execute(state: &AppState, ns: &Namespace, params: SearchParams) -> Resu
         fresh: params.fresh,
     };
     request.validate()?;
-    let response = backend.service.search(ns, request).await?;
-    Ok(SearchReply { response, embed_us: embed_time.as_micros() as u64 })
+    let held = hold(state)?;
+    let found = backend.service.search(ns, request).await;
+    match &found {
+        Ok(response) => held.settle(requests(&response.trace)),
+        // Costs one read, and names are free to make up.
+        Err(Error::NotFound(_)) => held.settle_by_meter(),
+        Err(_) => drop(held),
+    }
+    Ok(SearchReply { response: found?, embed_us: embed_time.as_micros() as u64 })
 }
 
 /// Runs the model on the blocking pool, so a large batch can't stall other

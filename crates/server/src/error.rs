@@ -49,6 +49,14 @@ impl ApiError {
         let message = format!("too many requests; try again in {} s", whole_seconds(wait));
         Self::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", message).retry_in(wait)
     }
+    /// The visitor asking may not have used any of it, so this doesn't blame them.
+    pub fn budget_used_up(wait: Duration) -> Self {
+        let message = format!(
+            "this demo runs on a free storage allowance, which is used up for now; try again in {} s",
+            whole_seconds(wait)
+        );
+        Self::new(StatusCode::TOO_MANY_REQUESTS, "budget_used_up", message).retry_in(wait)
+    }
     fn retry_in(self, wait: Duration) -> Self {
         Self { retry_after: Some(wait), ..self }
     }

@@ -1,18 +1,19 @@
 //! Process startup. The port opens first and the slow parts load behind it.
 
-use std::{error::Error, process::ExitCode, sync::Arc};
+use std::{error::Error, process::ExitCode, sync::Arc, thread::available_parallelism};
 
 use coldseek_embed::Embedder;
 use coldseek_engine::{Engine, EngineConfig};
-use coldseek_server::{AppState, Backend, Config, router, serve, telemetry};
-use tokio::{net::TcpListener, task::JoinHandle};
+use coldseek_server::{AppState, Backend, Config, meter::MeteredStore, router, serve, startup, telemetry};
+use prometheus_client::metrics::counter::Counter;
+use tokio::{net::TcpListener, runtime::Handle, task::JoinHandle};
 
 type Failure = Box<dyn Error + Send + Sync>;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     telemetry::init();
-    match run().await {
+    let runtime = startup::runtime(available_parallelism().map_or(1, usize::from));
+    match runtime.map_err(Failure::from).and_then(|runtime| runtime.block_on(run())) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(error, "stopped by an error");
@@ -29,9 +30,11 @@ async fn run() -> Result<(), Failure> {
     let state = AppState::new(&config);
     let app = router(state.clone(), &config);
     let listener = TcpListener::bind(("0.0.0.0", config.port)).await?;
-    tracing::info!(port = config.port, writes = config.admin_token.is_some(), "listening");
+    let threads = Handle::current().metrics().num_workers();
+    tracing::info!(port = config.port, writes = config.admin_token.is_some(), threads, "listening");
 
-    let loading = tokio::task::spawn_blocking(move || load(&config));
+    let reads = state.metrics().storage_reads().clone();
+    let loading = tokio::task::spawn_blocking(move || load(&config, reads));
     tokio::select! {
         result = serve::serve(listener, app, stop, serve::DRAIN_TIME) => Ok(result?),
         error = finish_loading(loading, state) => Err(error),
@@ -44,6 +47,7 @@ async fn finish_loading(loading: JoinHandle<Result<Backend, Failure>>, state: Ap
         Ok(Ok(backend)) => {
             state.set_backend(backend);
             tracing::info!("ready");
+            startup::open_namespace(&state).await;
             std::future::pending().await
         }
         Ok(Err(error)) => error,
@@ -51,9 +55,9 @@ async fn finish_loading(loading: JoinHandle<Result<Backend, Failure>>, state: Ap
     }
 }
 
-fn load(config: &Config) -> Result<Backend, Failure> {
+fn load(config: &Config, reads: Counter) -> Result<Backend, Failure> {
     let embedder = Embedder::load(&config.model_dir, config.dim)?;
-    let store = coldseek_storage::store_from_env()?;
+    let store = Arc::new(MeteredStore::new(coldseek_storage::store_from_env()?, reads));
     let engine =
         Engine::new(store, EngineConfig { dim: config.dim, cache_bytes: config.cache_bytes, ..Default::default() });
     Ok(Backend { service: Arc::new(engine), embedder: Arc::new(embedder) })
