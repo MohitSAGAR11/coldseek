@@ -116,15 +116,16 @@ impl History {
     }
 
     /// Whether something happened after which files may stay behind for good: a
-    /// compaction or load that never finished or doesn't know its outcome, or a
+    /// compaction or load that was cut short or doesn't know its outcome, or a
     /// delete that failed.
     pub fn excuses_orphans(&self) -> bool {
+        let signs = [" crashed", "delete failed", "write outcome unknown: manifest", "the client gave up"];
+        let excuse = |text: &str| signs.iter().any(|sign| text.contains(sign));
         let unfinished = |op: &Op| {
             let builds = matches!(op.call, Call::Compact | Call::Load(_));
-            builds && matches!(&op.reply, Some(Reply::Failed(why)) if !why.starts_with("conflict"))
+            builds && matches!(&op.reply, Some(Reply::Failed(why)) if excuse(why))
         };
-        let signs = [" crashed", "delete failed", "compaction failed"];
-        self.ops.iter().any(unfinished) || self.notes.iter().any(|n| signs.iter().any(|sign| n.text.contains(sign)))
+        self.ops.iter().any(unfinished) || self.notes.iter().any(|n| excuse(&n.text))
     }
 
     /// One line per event. With `key`, only operations that involve it.

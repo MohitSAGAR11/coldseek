@@ -110,6 +110,7 @@ fn engine(rng: &mut StdRng, trip_ms: u64, calm: bool) -> EngineConfig {
         retire_grace: Duration::from_millis(if calm { 15 * MINUTE_MS } else { grace_ms }),
         // Without any slack a reader may lose the race against trimming for ever.
         wal_keep: if calm { 16 } else { pick(rng, &[0, 0, 1, 3, 64]) },
+        compact_after_docs: pick(rng, &[4, 4_000]),
         ..EngineConfig::default()
     }
 }

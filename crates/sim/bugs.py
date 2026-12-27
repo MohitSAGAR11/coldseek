@@ -144,8 +144,14 @@ BUGS = {
          "payload.clone(), if matches!(mode, PutMode::Create) { mode.clone() } else { PutMode::Overwrite }.into())"),
     ]),
     "file-gone-is-not-found": ("a replaced file is reported as 'not found'", None, [
-        (NAMESPACE, "Error::NotFound(key) => Error::Conflict(",
-         "Error::NotFound(key) if key.is_empty() => Error::Conflict("),
+        (NAMESPACE, "        let Error::NotFound(key) = e else { return e };\n",
+         "        let Error::NotFound(key) = &e else { return e };\n        if epoch > 0 {\n            return e;\n        }\n"),
+    ]),
+    "file-gone-is-damage": ("a replaced file is reported as lost", None, [
+        (NAMESPACE, "Ok(Some((now, _))) if now.epoch == epoch =>", "Ok(Some((now, _))) if now.epoch >= epoch =>"),
+    ]),
+    "place-in-log-kept": ("a server that fell behind the trimmed log never starts over", None, [
+        (NAMESPACE, "                    continue_log = false;\n", "                    continue_log = prev.is_some();\n"),
     ]),
 }
 

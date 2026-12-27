@@ -37,6 +37,13 @@ pub async fn finish(cluster: &Cluster, seed: u64) -> Vec<String> {
             }
         }
     }
+    // Whatever these went through, and however far they fell behind, they recover.
+    for server in cluster.heal() {
+        let after = agreed(cluster, &server, "on a server that was there all along", &mut wrong).await;
+        if after != before {
+            wrong.push(format!("server {} has {after:?} instead of {before:?}", server.number));
+        }
+    }
     match first.engine.stats(&cluster.world.ns).await {
         Ok(s) if s.wal_entries == 0 => {}
         other => wrong.push(format!("compacting left entries in the log: {other:?}")),
