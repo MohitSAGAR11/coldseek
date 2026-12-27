@@ -54,3 +54,18 @@ pub async fn delete_all(store: &Arc<dyn ObjectStore>, keys: impl IntoIterator<It
         })
         .await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn a_large_object_is_stored_whole() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let bytes: Bytes = (0..MULTIPART_ABOVE + PART + 12_345).map(|i| (i % 251) as u8).collect::<Vec<_>>().into();
+        put(&store, "large", bytes.clone()).await.unwrap();
+        let stored = store.get(&Path::from("large")).await.unwrap().bytes().await.unwrap();
+        assert!(stored == bytes, "{} bytes stored of {}", stored.len(), bytes.len());
+    }
+}
