@@ -76,12 +76,12 @@ BUGS = {
          "            if attempt == 0 {\n                return Ok(Claim::Taken);\n            }\n"
          "            match self.retry.try_read(self.store.as_ref(), &key).await {"),
     ]),
-    "own-entry-not-recognised": (
-        "a writer that finds its own entry stores it again",
-        "the copy is skipped by the repeat check", [
-            (COMMIT, "if WalEntry::decode(&object.bytes)?.id == entry.id =>",
-             "if WalEntry::decode(&object.bytes)?.id == entry.id && entry.seq == 0 =>"),
-        ]),
+    # The repeat check hides the copies from clients. But the log grows so fast that
+    # an entry landing late can be further below the floor than cleanup looks.
+    "own-entry-not-recognised": ("a writer that finds its own entry stores it again", None, [
+        (COMMIT, "if WalEntry::decode(&object.bytes)?.id == entry.id =>",
+         "if WalEntry::decode(&object.bytes)?.id == entry.id && entry.seq == 0 =>"),
+    ]),
     "own-entry-not-recognised-and-no-repeat-check": ("the same, without the repeat check", None, [
         (COMMIT, "if WalEntry::decode(&object.bytes)?.id == entry.id =>",
          "if WalEntry::decode(&object.bytes)?.id == entry.id && entry.seq == 0 =>"),
