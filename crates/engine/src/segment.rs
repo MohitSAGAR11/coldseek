@@ -71,10 +71,15 @@ pub fn build(mut docs: Vec<Document>, dim: usize, keep_raw: bool) -> Result<Buil
     Ok(BuiltSegment { rows, vectors: built.file, text, filters, docs, raw })
 }
 
-/// Uploads every file under a fresh random id. Nothing can see the segment until
+/// Uploads every file under `id`, which must be fresh and random. Nothing can see the segment until
 /// a manifest names it, so a failure here leaves only unreferenced objects.
-pub async fn upload(store: &Arc<dyn ObjectStore>, ns: &Namespace, built: BuiltSegment) -> Result<SegmentMeta> {
-    let id = format!("{:032x}", rand::random::<u128>());
+pub async fn upload(
+    store: &Arc<dyn ObjectStore>,
+    ns: &Namespace,
+    id: u128,
+    built: BuiltSegment,
+) -> Result<SegmentMeta> {
+    let id = format!("{id:032x}");
     let put = |name: &str, file: BuiltFile| {
         let key = ns.segment_file(&id, name);
         async move {

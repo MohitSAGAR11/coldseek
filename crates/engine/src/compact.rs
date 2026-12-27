@@ -3,26 +3,19 @@
 //! Nothing here is visible until the manifest swap. If another server compacts
 //! first, the swap fails and this attempt's files are discarded.
 
-use std::{
-    collections::HashSet,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{collections::HashSet, sync::Arc};
 
 use coldseek_core::{Document, Error, FileRef, Manifest, Result, SegmentMeta, manifest::Retired};
 use roaring::RoaringBitmap;
 
 use crate::{
-    namespace::NamespaceState,
+    Env,
+    namespace::{NamespaceState, replaced},
     objects, raw,
     segment::{self, BuiltSegment},
     snapshot::{LiveSegment, Snapshot, build_tombstones},
 };
 
-/// Entries kept behind the indexed point, so a writer that is merely slow is
-/// not mistaken for one that wrote to a deleted position. That mistake would be
-/// harmless, since repeated batches are skipped, but it costs another append.
-const WAL_KEEP: u64 = 64;
 /// Positions swept again below the old floor, in case an earlier cleanup died.
 const WAL_RESWEEP: u64 = 256;
 
@@ -109,7 +102,8 @@ async fn gather(state: &NamespaceState, snap: &Snapshot, plan: &Plan<'_>) -> Res
         let mut rows = RoaringBitmap::new();
         rows.insert_range(0..s.meta.rows);
         let rows: Vec<u32> = (rows - &s.dead).into_iter().collect();
-        let (matrix, stored) = futures::try_join!(raw::read_all(&reader, file), s.open.docs.fetch(&reader, &rows))?;
+        let (matrix, stored) =
+            futures::try_join!(raw::read_all(&reader, file), s.open.docs.fetch(&reader, &rows)).map_err(replaced)?;
         docs.extend(rows.iter().zip(stored).map(|(&row, d)| Document {
             id: d.id,
             vector: matrix.row(row as usize).to_vec(),
@@ -142,13 +136,13 @@ async fn prepare(
     }
     if !docs.is_empty() {
         let (dim, keep_raw) = (snap.manifest.dim as usize, docs.len() as u64 <= u64::from(state.cfg.merge_max_rows));
-        let built = build_off_thread(docs, dim, keep_raw).await?;
-        let meta = segment::upload(&state.store, &state.ns, built).await?;
+        let built = build_off_thread(&state.env, docs, dim, keep_raw).await?;
+        let meta = segment::upload(&state.store, &state.ns, state.env.random_id(), built).await?;
         uploaded.extend(segment::keys(&meta));
         segments.push(meta);
     }
 
-    let now = now_ms();
+    let now = state.env.now_ms();
     let grace = state.cfg.retire_grace.as_millis() as u64;
     let (due, waiting): (Vec<Retired>, Vec<Retired>) =
         snap.manifest.retired.iter().cloned().partition(|r| now.saturating_sub(r.retired_at_ms) >= grace);
@@ -161,7 +155,7 @@ async fn prepare(
         dim: snap.manifest.dim,
         segments,
         wal_indexed,
-        wal_floor: (wal_indexed + 1).saturating_sub(WAL_KEEP).max(snap.manifest.wal_floor),
+        wal_floor: (wal_indexed + 1).saturating_sub(state.cfg.wal_keep).max(snap.manifest.wal_floor),
         writers: snap.writers.clone(),
         retired: waiting
             .into_iter()
@@ -180,7 +174,7 @@ async fn with_tombstones(
         return Ok((s.meta.clone(), None));
     }
     let file = build_tombstones(&s.dead)?;
-    let key = state.ns.segment_file(&s.meta.id, &format!("tombstones-{:032x}", rand::random::<u128>()));
+    let key = state.ns.segment_file(&s.meta.id, &format!("tombstones-{:032x}", state.env.random_id()));
     let meta = FileRef { key: key.clone(), len: file.bytes.len() as u64, hot_len: file.hot_len };
     objects::put(&state.store, &key, file.bytes).await?;
     uploaded.push(key);
@@ -188,12 +182,8 @@ async fn with_tombstones(
     Ok((SegmentMeta { tombstones: Some(meta), ..s.meta.clone() }, replaced))
 }
 
-pub async fn build_off_thread(docs: Vec<Document>, dim: usize, keep_raw: bool) -> Result<BuiltSegment> {
-    tokio::task::spawn_blocking(move || segment::build(docs, dim, keep_raw)).await.map_err(Error::storage)?
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+pub async fn build_off_thread(env: &Env, docs: Vec<Document>, dim: usize, keep_raw: bool) -> Result<BuiltSegment> {
+    env.off_thread(move || segment::build(docs, dim, keep_raw)).await
 }
 
 /// Runs in the background after enough writes. Losing a race is normal.

@@ -10,9 +10,19 @@ use coldseek_storage::{BlockCache, ManifestStore, ManifestVersion, TracedReader,
 use object_store::ObjectStore;
 use tokio::sync::{Mutex, OnceCell};
 
-use crate::{EngineConfig, snapshot::Snapshot};
+use crate::{EngineConfig, Env, snapshot::Snapshot};
 
 const RELOADS: u32 = 5;
+
+/// Turns a missing segment file into a conflict. The manifest named it, so another
+/// server has replaced it since. "Not found" would be an answer about the
+/// document or namespace the caller asked for, and a wrong one.
+pub fn replaced(e: Error) -> Error {
+    match e {
+        Error::NotFound(key) => Error::Conflict(format!("{key} was replaced while it was being read")),
+        e => e,
+    }
+}
 
 struct Refreshed {
     started: u64,
@@ -44,6 +54,7 @@ pub struct NamespaceState {
     pub store: Arc<dyn ObjectStore>,
     pub cfg: EngineConfig,
     pub cache: BlockCache,
+    pub env: Env,
     pub manifests: ManifestStore,
     wal: WalReader,
     writer: OnceCell<WalWriter>,
@@ -55,10 +66,10 @@ pub struct NamespaceState {
 }
 
 impl NamespaceState {
-    pub fn new(ns: Namespace, store: Arc<dyn ObjectStore>, cache: BlockCache, cfg: EngineConfig) -> Self {
+    pub fn new(ns: Namespace, store: Arc<dyn ObjectStore>, cache: BlockCache, cfg: EngineConfig, env: Env) -> Self {
         Self {
-            manifests: ManifestStore::new(store.clone(), ns.clone()),
-            wal: WalReader::new(store.clone(), ns.clone()),
+            manifests: ManifestStore::with_seed(store.clone(), ns.clone(), env.random_seed()),
+            wal: WalReader::with_seed(store.clone(), ns.clone(), env.random_seed()),
             writer: OnceCell::new(),
             ticket: AtomicU64::new(0),
             refreshing: Mutex::new(None),
@@ -68,6 +79,7 @@ impl NamespaceState {
             store,
             cfg,
             cache,
+            env,
         }
     }
 
@@ -118,9 +130,7 @@ impl NamespaceState {
                 Ok(s) => return Ok(s),
                 // The log was trimmed, or a merged segment deleted, under us. The
                 // current manifest no longer depends on what went missing.
-                Err(e @ (Error::Conflict(_) | Error::NotFound(_)))
-                    if prev.is_some() || matches!(e, Error::Conflict(_)) =>
-                {
+                Err(e @ Error::Conflict(_)) => {
                     last_error = e;
                     prev = None;
                 }
@@ -142,7 +152,8 @@ impl NamespaceState {
         };
         // Hot regions live inside the open segment, so they skip the block cache.
         let open = trace.uncached().stage(2, "open");
-        let next = Snapshot::assemble(&open, manifest, version, entries, prev.map(Arc::as_ref)).await?;
+        let next =
+            Snapshot::assemble(&open, manifest, version, entries, prev.map(Arc::as_ref)).await.map_err(replaced)?;
         let opened = open.reads().iter().any(|r| r.stage == "open");
         Ok(Latest { snapshot: Arc::new(next), steps: steps + u32::from(opened) })
     }
@@ -190,7 +201,8 @@ impl NamespaceState {
                     Err(e) => return Err(e),
                 }
             }
-            WalWriter::open(self.store.clone(), self.ns.clone(), self.cfg.wal.clone()).await
+            let id = self.env.random_id();
+            WalWriter::open_as(self.store.clone(), self.ns.clone(), self.cfg.wal.clone(), id).await
         };
         self.writer.get_or_try_init(open).await
     }

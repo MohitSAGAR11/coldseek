@@ -54,6 +54,7 @@ impl World {
             fail_after: 0.15,
             throttle: 0.05,
             max_latency_ms: 3_000,
+            ..FaultPlan::default()
         };
         Arc::new(FaultStore::new(self.inner.clone(), plan))
     }

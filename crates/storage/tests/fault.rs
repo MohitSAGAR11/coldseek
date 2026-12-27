@@ -16,7 +16,14 @@ fn key(i: usize) -> Path {
 
 /// Runs a fixed workload and returns what the caller saw, with timings.
 async fn outcomes(seed: u64) -> Vec<(bool, bool, u128)> {
-    let plan = FaultPlan { seed, fail_before: 0.2, fail_after: 0.2, throttle: 0.1, max_latency_ms: 40 };
+    let plan = FaultPlan {
+        seed,
+        fail_before: 0.2,
+        fail_after: 0.2,
+        throttle: 0.1,
+        max_latency_ms: 40,
+        ..FaultPlan::default()
+    };
     let (inner, store) = wrap(plan);
     let started = Instant::now();
     let mut seen = vec![];
