@@ -65,6 +65,12 @@ BUGS = {
     "one-writer-remembered": ("the manifest remembers the progress of only one writer", None, [
         (CORE, "MAX_WRITERS: usize = 128", "MAX_WRITERS: usize = 1"),
     ]),
+    "no-time-limit": (
+        "a writer stores a batch again however long ago it first tried",
+        "it only matters once 128 newer writers are indexed", [
+            (COMMIT, "if first_put.elapsed() >= WAL_RETENTION / 2 {",
+             "if first_put.elapsed() >= WAL_RETENTION / 2 && entry.seq == 0 {"),
+        ]),
     "lost-reply-is-failure": ("after a PUT fails, the writer moves on without looking", None, [
         (COMMIT, "            match self.retry.try_read(self.store.as_ref(), &key).await {",
          "            if attempt == 0 {\n                return Ok(Claim::Taken);\n            }\n"
@@ -99,15 +105,21 @@ BUGS = {
         "the reference check spares files in use", [NO_SWAP_SAFEGUARD]),
     "no-swap-safeguard-and-no-reference-check": ("both of these", None, [NO_SWAP_SAFEGUARD, NO_REFERENCE_CHECK]),
     "share-old-refresh": ("a caller shares a refresh that began before it arrived", None, [
-        (NAMESPACE, "        let started = self.ticket();\n        let snapshot = self.load(self.cached()).await?;\n",
-         "        let snapshot = self.load(self.cached()).await?;\n        let started = self.ticket();\n"),
+        (NAMESPACE, "        let started = self.ticket();\n        let latest = self.load(self.cached(), trace).await?;\n",
+         "        let latest = self.load(self.cached(), trace).await?;\n        let started = self.ticket();\n"),
     ]),
     "stale-search": ("a search returns the speculative result although something changed", None, [
-        (SEARCH, "if Arc::ptr_eq(&known, &latest) {", "if Arc::ptr_eq(&known, &latest) || known.last_seq() > 0 {"),
+        (SEARCH, "if Arc::ptr_eq(&known, &latest.snapshot) {",
+         "if Arc::ptr_eq(&known, &latest.snapshot) || known.last_seq() > 0 {"),
     ]),
-    "tail-with-a-hole": ("a refresh keeps its place in the log although the index moved past it", None, [
-        (NAMESPACE, "if p.last_seq() + new.len() as u64 >= manifest.wal_indexed =>",
-         "if p.last_seq() + new.len() as u64 >= manifest.wal_indexed.min(1) =>"),
+    "log-not-read-again": (
+        "a refresh whose manifest is ahead of the log it read doesn't read the log again",
+        "the log did end there when it was read, so nothing acknowledged earlier is missing", [
+            (NAMESPACE, "if p.last_seq() + new.len() as u64 >= manifest.wal_indexed =>",
+             "if p.last_seq() + new.len() as u64 >= manifest.wal_indexed.min(1) =>"),
+        ]),
+    "refresh-skips-an-entry": ("a refresh continues one position too far", None, [
+        (NAMESPACE, "self.wal.tail(p.last_seq())", "self.wal.tail(p.last_seq() + 1)"),
     ]),
     "merge-revives-dead-rows": ("merging copies replaced and deleted rows too", None, [
         (COMPACT, "(rows - &s.dead).into_iter()", "(rows - &RoaringBitmap::new()).into_iter()"),
@@ -148,13 +160,23 @@ def write(path, data):
         path.write_bytes(data)
 
 
+def read(path):
+    return path.read_bytes().decode("utf-8").replace("\r\n", "\n")
+
+
+def check_patterns():
+    """Before the first build, since each one takes a while."""
+    stale = [f"{name}: {file} has this {n} times, not once:\n{old}"
+             for name, (_, _, changes) in BUGS.items() for file, old, _ in changes
+             if (n := read(ROOT / file).count(old)) != 1]
+    if stale:
+        sys.exit("\n".join(stale))
+
+
 def put_in(changes):
     for file, old, new in changes:
         path = COPY / file
-        text = path.read_bytes().decode("utf-8").replace("\r\n", "\n")
-        if text.count(old) != 1:
-            sys.exit(f"{file}: expected this exactly once, found {text.count(old)} times:\n{old}")
-        path.write_bytes(text.replace(old, new).encode("utf-8"))
+        path.write_bytes(read(path).replace(old, new).encode("utf-8"))
 
 
 def build():
@@ -186,6 +208,7 @@ def main():
     unknown = [n for n in args.names if n not in BUGS]
     if unknown:
         sys.exit(f"no such bug: {unknown}. There are: {', '.join(BUGS)}")
+    check_patterns()
     surprises = 0
     for name in args.names or BUGS:
         what, harmless, changes = BUGS[name]
