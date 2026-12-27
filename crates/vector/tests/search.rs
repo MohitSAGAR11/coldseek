@@ -4,7 +4,7 @@ mod common;
 
 use coldseek_core::{Error, ScoredRow};
 use coldseek_vector::{BuildParams, Matrix, SearchParams, VectorIndex, build, dot, exact};
-use common::{Fixture, Topics, file_ref, random_matrix, store};
+use common::{Fixture, Recorder, Topics, file_ref, merged, random_matrix, store};
 use roaring::RoaringBitmap;
 
 fn params(k: usize, probes: usize, rerank: usize) -> SearchParams {
@@ -86,7 +86,7 @@ async fn probing_everything_with_full_rerank_matches_brute_force() {
         let query = f.vectors.row(q);
         let found = f.search(query, &params(10, usize::MAX, usize::MAX), None).await;
         let truth = f.exact(query, 10, None);
-        assert_eq!(found.scanned, 600);
+        assert_eq!(found.scanned, 1_200, "every row has a code in two clusters");
         // int8 rounding may swap near-ties, so compare scores by rank.
         for (a, b) in found.hits.iter().zip(&truth) {
             assert!((a.score - b.score).abs() < 5e-3, "{a:?} against {b:?}");
@@ -113,6 +113,65 @@ async fn clusters_without_permitted_rows_do_not_use_up_probes() {
     let allow: RoaringBitmap = ranked[2_997..].iter().map(|h| h.row).collect();
     let out = f.search(query, &params(3, 3, 1), Some(&allow)).await;
     assert_eq!(out.hits.iter().map(|h| h.row).collect::<RoaringBitmap>(), allow);
+}
+
+#[tokio::test]
+async fn a_row_read_through_both_its_clusters_is_returned_once() {
+    let f = topics(1_000, 32).await;
+    for probes in [2, 10, usize::MAX] {
+        for allow in [None, Some((0..1_000).filter(|r| r % 3 == 0).collect::<RoaringBitmap>())] {
+            let out = f.search(f.vectors.row(5), &params(1_000, probes, 1), allow.as_ref()).await;
+            let distinct: RoaringBitmap = out.hits.iter().map(|h| h.row).collect();
+            assert_eq!(out.hits.len() as u64, distinct.len(), "{probes} probes");
+            assert!(allow.is_none_or(|a| distinct.is_subset(&a)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn clusters_probed_together_are_neighbours_in_the_file() {
+    let f = topics(20_000, 64).await;
+    let recorder = Recorder::new(&f.blobs);
+    for q in 0..50 {
+        f.index.search(&recorder, &f.blobs, f.vectors.row(q * 400), &params(10, 32, 5), None).await.unwrap();
+    }
+    let (requests, _) = merged(&recorder.queries(), 0);
+    assert!(requests < 20.0, "32 clusters took {requests} separate reads");
+}
+
+#[tokio::test]
+async fn a_filter_favours_clusters_with_more_permitted_rows() {
+    // Two groups at nearly the same distance from the query, the second a bit nearer.
+    let angles = (0..80).map(|i| if i < 40 { 0.52 } else { -0.50 } + (i % 40) as f32 * 1e-3);
+    let data = angles.flat_map(|a: f32| [a.cos(), a.sin()]).collect();
+    let two = BuildParams { clusters: Some(2), ..BuildParams::default() };
+    let f = Fixture::new(Matrix { dim: 2, data }, &two).await;
+    assert_eq!(f.index.clusters(), 2);
+    let in_second = |row: &u32| f.built.order[*row as usize] >= 40;
+    let search = async |allow: Option<&RoaringBitmap>| {
+        // Rows found through a second code would hide which cluster was probed.
+        let recorder = Recorder::new(&f.blobs);
+        f.index.search(&recorder, &f.blobs, &[1.0, 0.0], &params(80, 1, 1), allow).await.unwrap();
+        recorder.queries()[0][0].start
+    };
+    let nearest = search(None).await;
+    let one_of_the_second = (0..80).find(in_second).unwrap();
+    let mut allow: RoaringBitmap = (0..80).filter(|r| !in_second(r)).collect();
+    allow.insert(one_of_the_second);
+    assert_ne!(search(Some(&allow)).await, nearest, "one permitted row is not worth a read when 40 are as close");
+}
+
+#[tokio::test]
+async fn rerank_is_a_minimum_that_grows_with_k() {
+    let f = topics(3_000, 32).await;
+    let reranked = async |k, rerank| {
+        let recorder = Recorder::new(&f.blobs);
+        f.index.search(&f.blobs, &recorder, f.vectors.row(8), &params(k, usize::MAX, rerank), None).await.unwrap();
+        recorder.queries()[0].len()
+    };
+    assert!((11..=20).contains(&reranked(10, 0).await));
+    assert!((21..=60).contains(&reranked(10, 60).await));
+    assert!((101..=200).contains(&reranked(100, 60).await));
 }
 
 #[tokio::test]

@@ -1,20 +1,24 @@
 //! Turns a matrix into a segment's vector file.
 
+use std::ops::Range;
+
 use coldseek_core::{ContainerWriter, Error, Result, container::kind};
 use rand::{SeedableRng, rngs::StdRng};
 use rayon::prelude::*;
 
-use crate::kmeans::{self, Cluster};
+use crate::arrange::arrange;
+use crate::kmeans;
 use crate::layout::{self, MAX_DIM, Shape};
 use crate::rabitq::Encoder;
 use crate::rotation::Rotation;
 use crate::simd::dot_f32;
+use crate::spill::second_homes;
 use crate::{BuildParams, BuiltVectors, Matrix};
 
-/// Clusters per square root of the row count. At 200k rows, 1.5 times the clusters
-/// read 30% fewer bytes at the same recall and number of probes, so this takes
-/// about what the memory budget allows: at 1M rows and 256 dimensions the hot part
-/// is 2.6 MB of the permitted 3 MB.
+/// Clusters per square root of the row count. More clusters read fewer bytes for the
+/// same recall, though not in fewer requests, so this takes about what the memory
+/// budget allows: at 1M rows and 256 dimensions the hot part is 2.6 MB of the
+/// permitted 3 MB.
 const CLUSTERS_PER_SQRT: f64 = 2.5;
 /// How far a squared length may stray from 1, to allow for f32 rounding.
 const UNIT_TOLERANCE: f32 = 1e-2;
@@ -25,22 +29,29 @@ pub fn build(vectors: &Matrix, params: &BuildParams) -> Result<BuiltVectors> {
     let mut rng = StdRng::seed_from_u64(params.seed);
     let rotation = Rotation::random(vectors.dim, &mut rng);
     let wanted = params.clusters.unwrap_or_else(|| default_clusters(vectors.rows()));
-    let clusters = kmeans::cluster(vectors, wanted, params.iterations, &mut rng);
+    let clusters = arrange(vectors, &kmeans::cluster(vectors, wanted, params.iterations, &mut rng));
+    let guests = second_homes(vectors, &clusters);
     let order: Vec<u32> = clusters.iter().flat_map(|c| c.rows.iter().copied()).collect();
     let shape = Shape { dim: vectors.dim, rows: order.len(), clusters: clusters.len() };
 
-    let first_rows = clusters.iter().scan(0u32, |next, c| {
-        let first = *next;
-        *next += c.rows.len() as u32;
-        Some(first)
-    });
-    let jobs: Vec<(&Cluster, u32)> = clusters.iter().zip(first_rows).collect();
-    let (codes, records): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
-        jobs.into_par_iter().map(|(c, first_row)| encode_cluster(vectors, &rotation, c, first_row)).unzip();
+    let first_rows: Vec<usize> = clusters
+        .iter()
+        .scan(0, |next, c| {
+            let first = *next;
+            *next += c.rows.len();
+            Some(first)
+        })
+        .collect();
+    let encoder = ClusterEncoder { vectors, rotation: &rotation, order: &order };
+    let (codes, records): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (&clusters, &guests, &first_rows)
+        .into_par_iter()
+        .map(|(c, guests, first)| encoder.encode(&c.centroid, *first..first + c.rows.len(), guests))
+        .unzip();
     let table = clusters
         .iter()
+        .zip(&guests)
         .zip(&codes)
-        .flat_map(|(c, block)| [c.rows.len() as u32, crc32fast::hash(block)])
+        .flat_map(|((c, guests), block)| [c.rows.len() as u32, guests.len() as u32, crc32fast::hash(block)])
         .flat_map(u32::to_le_bytes)
         .collect();
     let centroids = clusters.iter().flat_map(|c| &c.centroid).flat_map(|v| v.to_le_bytes()).collect();
@@ -82,17 +93,32 @@ pub fn is_unit(v: &[f32]) -> bool {
     (dot_f32(v, v) - 1.0).abs() < UNIT_TOLERANCE
 }
 
-/// Returns the cluster's code block and the int8 records of its rows.
-fn encode_cluster(vectors: &Matrix, rotation: &Rotation, cluster: &Cluster, first_row: u32) -> (Vec<u8>, Vec<u8>) {
-    let encoder = Encoder::new(rotation, &cluster.centroid);
-    let (mut codes, mut records) = (Vec::new(), Vec::new());
-    let mut factors = Vec::with_capacity(cluster.rows.len());
-    for (row, input) in (first_row..).zip(&cluster.rows) {
-        let (f, residual) = encoder.encode(vectors.row(*input as usize), &mut codes);
-        layout::write_record(row, &residual, &mut records);
-        factors.push(f);
+struct ClusterEncoder<'a> {
+    vectors: &'a Matrix,
+    rotation: &'a Rotation,
+    /// `order[row in the file] = row in vectors`.
+    order: &'a [u32],
+}
+
+impl ClusterEncoder<'_> {
+    /// Returns the cluster's code block and the int8 records of its own rows.
+    fn encode(&self, centroid: &[f32], rows: Range<usize>, guests: &[u32]) -> (Vec<u8>, Vec<u8>) {
+        let encoder = Encoder::new(self.rotation, centroid);
+        let (mut codes, mut records) = (Vec::new(), Vec::new());
+        let mut factors = Vec::with_capacity(rows.len() + guests.len());
+        let mut encode = |row: usize| {
+            let (f, residual) = encoder.encode(self.vectors.row(self.order[row] as usize), &mut codes);
+            factors.push(f);
+            residual
+        };
+        for row in rows {
+            layout::write_record(row as u32, &encode(row), &mut records);
+        }
+        for row in guests {
+            encode(*row as usize);
+        }
+        (layout::write_code_block(&codes, &factors, guests), records)
     }
-    (layout::write_code_block(&codes, &factors), records)
 }
 
 #[cfg(test)]
@@ -103,7 +129,7 @@ mod tests {
     fn a_million_rows_stay_within_the_memory_budget() {
         // Splitting oversized clusters added up to 7% in the 200k and 1M runs.
         let clusters = default_clusters(1_000_000) as f64 * 1.07;
-        let bytes_per_cluster = (256 * size_of::<f32>() + 8) as f64;
+        let bytes_per_cluster = (256 * size_of::<f32>() + 12) as f64;
         assert!(clusters * bytes_per_cluster < 3e6);
     }
 }

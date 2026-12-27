@@ -16,10 +16,28 @@ use crate::simd::dot_f32;
 use crate::topk::TopK;
 use crate::{SearchParams, VectorHits};
 
+/// Clusters are ranked by `<q, c> - weight * |c|^2`. A weight of 0.5 would rank by
+/// distance, and 0 would ignore how spread out a cluster is. Halfway between them
+/// beat both on 100k papers: reading 4% of the rows, it reached 91.6% of the true
+/// top ten, against 90.2% and 90.6%.
+const CENTROID_LENGTH_WEIGHT: f32 = 0.25;
+/// Under a filter, clusters gain this times the logarithm of how many of their rows
+/// are permitted. Each costs the same to read, however few rows of it can match. Of
+/// 0.01 to 0.08, this was best for filters that permit 10%, 1% and 0.1% of a million
+/// papers. With 128 clusters probed it raised recall from 0.90 to 0.95 for the first.
+const PERMITTED_WEIGHT: f32 = 0.02;
+/// Rows reranked for each one returned, when `SearchParams::rerank` is less. Returning
+/// 100, recall at 100 was 0.79 with one, 0.93 with two and 0.94 with four.
+const CANDIDATES_PER_RESULT: usize = 2;
+
 #[derive(Debug, Clone)]
 struct ClusterEntry {
     rows: Range<u32>,
+    /// Rows of other clusters with a second code in this one.
+    guests: u32,
     crc: u32,
+    /// Where its code block starts, counted from the first one.
+    codes_at: u64,
     /// Squared length of the centroid.
     norm: f32,
 }
@@ -51,9 +69,9 @@ impl VectorIndex {
         let shape = Shape::from_bytes(&hot.section(layout::TAG_META)?)?;
         let rotation = Rotation::from_bytes(shape.dim, &hot.section(layout::TAG_ROTATION)?)?;
         let centroids = layout::f32s(&hot.section(layout::TAG_CENTROIDS)?);
-        let clusters = read_clusters(&shape, &centroids, &hot.section(layout::TAG_CLUSTERS)?)?;
+        let (clusters, codes_len) = read_clusters(&shape, &centroids, &hot.section(layout::TAG_CLUSTERS)?)?;
         let (codes, int8) = (hot.cold_range(layout::TAG_CODES)?, hot.cold_range(layout::TAG_INT8)?);
-        let expected = (shape.code_block_start(shape.clusters, shape.rows), shape.record_start(shape.rows), file.len);
+        let expected = (codes_len, shape.record_start(shape.rows), file.len);
         if (codes.end - codes.start, int8.end - int8.start, int8.end) != expected {
             return Err(corrupt("file size does not match its header"));
         }
@@ -114,26 +132,33 @@ impl VectorIndex {
         Ok(VectorHits { hits, scanned })
     }
 
-    /// The `probes` nearest clusters that hold at least one permitted row.
+    /// The `probes` most promising clusters that hold at least one permitted row of
+    /// their own. Guests don't count: they are permitted in their own cluster too.
     fn choose_clusters(&self, query: &[f32], probes: usize, allow: Option<&RoaringBitmap>) -> Vec<Probe> {
         let query_norm = dot_f32(query, query);
         let scored = self.centroids.chunks_exact(self.shape.dim).zip(&self.clusters).enumerate();
-        // A heap sorts only as far as needed, even when a filter skips many clusters.
-        let mut nearest: BinaryHeap<Nearest> = scored
-            .map(|(cluster, (centroid, entry))| {
+        let mut best: BinaryHeap<Promise> = scored
+            .filter_map(|(cluster, (centroid, entry))| {
+                let bonus = match allow.map(|a| a.range_cardinality(entry.rows.clone())) {
+                    Some(0) => return None,
+                    Some(permitted) => PERMITTED_WEIGHT * (permitted as f32).ln(),
+                    None => 0.0,
+                };
                 let dot = dot_f32(query, centroid);
-                Nearest { cluster, dot, squared: query_norm + entry.norm - 2.0 * dot }
+                Some(Promise { cluster, dot, score: dot - CENTROID_LENGTH_WEIGHT * entry.norm + bonus })
             })
             .collect();
-        std::iter::from_fn(|| nearest.pop())
-            .filter(|n| allow.is_none_or(|a| a.range_cardinality(self.clusters[n.cluster].rows.clone()) > 0))
+        std::iter::from_fn(|| best.pop())
             .take(probes.max(1))
-            .map(|n| Probe { cluster: n.cluster, dot: n.dot, distance: n.squared.max(0.0).sqrt() })
+            .map(|p| {
+                let squared = query_norm + self.clusters[p.cluster].norm - 2.0 * p.dot;
+                Probe { cluster: p.cluster, dot: p.dot, distance: squared.max(0.0).sqrt() }
+            })
             .collect()
     }
 
     /// Estimates every permitted row of the probed clusters. Returns the rows worth
-    /// reranking, in file order, and how many were looked at.
+    /// reranking, in file order, and how many codes were looked at.
     fn scan(
         &self,
         rotated: &[f32],
@@ -143,25 +168,35 @@ impl VectorIndex {
         blocks: &[Bytes],
     ) -> Result<(Vec<u32>, u64)> {
         let code = QueryCode::new(rotated);
+        let read = ProbedRows::new(probes.iter().map(|p| self.clusters[p.cluster].rows.clone()));
         // Ranked by the highest score each row could plausibly have.
-        let mut hopeful = TopK::new(params.k.saturating_mul(params.rerank.max(1)));
+        let mut hopeful = TopK::new(params.rerank.max(params.k.saturating_mul(CANDIDATES_PER_RESULT)));
         let mut lowest = TopK::new(params.k);
         let mut scanned = 0;
         for (probe, bytes) in probes.iter().zip(blocks) {
             let entry = &self.clusters[probe.cluster];
-            let block = CodeBlock::parse(bytes, entry.crc, entry.rows.len(), self.shape.code_len())?;
-            // Positions within the cluster. A filter usually leaves only a few.
-            let start = entry.rows.start;
-            let permitted: Option<Vec<u32>> =
-                allow.map(|a| a.range(entry.rows.clone()).map(|row| row - start).collect());
-            let projections = code.project(&block.codes(permitted.as_deref()));
+            let own = entry.rows.len();
+            let block = CodeBlock::parse(bytes, &self.shape, entry.crc, own, entry.guests as usize)?;
+            let positions = allow.map(|a| permitted(a, entry, &block));
+            let projections = code.project(&block.codes(positions.as_deref()));
             for (i, projection) in projections.iter().enumerate() {
-                let position = permitted.as_ref().map_or(i as u32, |p| p[i]);
-                let factors = block.factors(position as usize);
+                let position = positions.as_ref().map_or(i, |p| p[i] as usize);
+                let factors = block.factors(position);
                 let estimate = factors.estimate(probe.dot, *projection);
                 let error = factors.error * probe.distance;
-                hopeful.push(ScoredRow { row: start + position, score: estimate + error });
-                lowest.push(ScoredRow { row: start + position, score: estimate - error });
+                let (high, low) = (estimate + error, estimate - error);
+                // Few rows get past this. Leaving their `low` out as well can only
+                // lower the floor below, which keeps more rows, not fewer.
+                if !hopeful.wants(high) {
+                    continue;
+                }
+                let guest = position.checked_sub(own).map(|i| block.guest(i));
+                if guest.is_some_and(|row| read.contains(row)) {
+                    continue; // Scored in its own cluster.
+                }
+                let row = guest.unwrap_or(entry.rows.start + position as u32);
+                hopeful.push(ScoredRow { row, score: high });
+                lowest.push(ScoredRow { row, score: low });
             }
             scanned += projections.len() as u64;
         }
@@ -192,9 +227,9 @@ impl VectorIndex {
     }
 
     fn code_range(&self, cluster: usize) -> Range<u64> {
-        let rows = &self.clusters[cluster].rows;
-        let start = self.codes_at + self.shape.code_block_start(cluster, rows.start as usize);
-        start..start + self.shape.code_block_len(rows.len())
+        let entry = &self.clusters[cluster];
+        let start = self.codes_at + entry.codes_at;
+        start..start + self.shape.code_block_len(entry.rows.len(), entry.guests as usize) as u64
     }
 
     fn record_range(&self, row: u32) -> Range<u64> {
@@ -203,23 +238,49 @@ impl VectorIndex {
     }
 }
 
-fn read_clusters(shape: &Shape, centroids: &[f32], table: &[u8]) -> Result<Vec<ClusterEntry>> {
-    if centroids.len() != shape.clusters * shape.dim || table.len() != shape.clusters * 8 {
+/// Returns the clusters and the total length of their code blocks.
+fn read_clusters(shape: &Shape, centroids: &[f32], table: &[u8]) -> Result<(Vec<ClusterEntry>, u64)> {
+    if centroids.len() != shape.clusters * shape.dim || table.len() != shape.clusters * 12 {
         return Err(corrupt("cluster table has the wrong size"));
     }
-    let (entries, _) = table.as_chunks::<8>();
+    let (entries, _) = table.as_chunks::<12>();
     let mut clusters = Vec::with_capacity(shape.clusters);
-    let mut first = 0u32;
+    let (mut first, mut codes_at) = (0u32, 0u64);
     for (entry, centroid) in entries.iter().zip(centroids.chunks_exact(shape.dim.max(1))) {
-        let [rows, crc] = layout::u32s(entry)[..] else { return Err(corrupt("cluster table")) };
-        let end = first.checked_add(rows).ok_or_else(|| corrupt("cluster sizes overflow"))?;
-        clusters.push(ClusterEntry { rows: first..end, crc, norm: dot_f32(centroid, centroid) });
+        let [rows, guests, crc] = layout::u32s(entry)[..] else { return Err(corrupt("cluster table")) };
+        let overflow = || corrupt("cluster sizes overflow");
+        let end = first.checked_add(rows).ok_or_else(overflow)?;
+        clusters.push(ClusterEntry { rows: first..end, guests, crc, codes_at, norm: dot_f32(centroid, centroid) });
         first = end;
+        let len = shape.code_block_len(rows as usize, guests as usize) as u64;
+        codes_at = codes_at.checked_add(len).ok_or_else(overflow)?;
     }
     if first as usize != shape.rows {
         return Err(corrupt("cluster sizes do not add up"));
     }
-    Ok(clusters)
+    Ok((clusters, codes_at))
+}
+
+/// Positions in the block of the rows a filter permits.
+fn permitted(allow: &RoaringBitmap, entry: &ClusterEntry, block: &CodeBlock) -> Vec<u32> {
+    let own = allow.range(entry.rows.clone()).map(|row| row - entry.rows.start);
+    let guests = (entry.rows.len() as u32..).zip(block.guests()).filter(|(_, row)| allow.contains(*row));
+    own.chain(guests.map(|(position, _)| position)).collect()
+}
+
+/// Tells whether a row belongs to one of the probed clusters.
+struct ProbedRows(Vec<Range<u32>>);
+
+impl ProbedRows {
+    fn new(clusters: impl Iterator<Item = Range<u32>>) -> Self {
+        let mut ranges: Vec<_> = clusters.collect();
+        ranges.sort_unstable_by_key(|r| r.start);
+        Self(ranges)
+    }
+
+    fn contains(&self, row: u32) -> bool {
+        self.0.get(self.0.partition_point(|r| r.end <= row)).is_some_and(|r| r.contains(&row))
+    }
 }
 
 /// One round trip. A reader that returns the wrong number of buffers is a bug,
@@ -232,26 +293,26 @@ async fn read(reader: &dyn BlobReader, key: &str, ranges: &[Range<u64>]) -> Resu
     Ok(blocks)
 }
 
-/// Orders a max-heap so the closest centroid comes out first, ties by number.
-struct Nearest {
+/// Orders a max-heap so the best cluster comes out first, ties by number.
+struct Promise {
     cluster: usize,
     dot: f32,
-    squared: f32,
+    score: f32,
 }
 
-impl Ord for Nearest {
+impl Ord for Promise {
     fn cmp(&self, other: &Self) -> Ordering {
-        other.squared.total_cmp(&self.squared).then(other.cluster.cmp(&self.cluster))
+        self.score.total_cmp(&other.score).then(other.cluster.cmp(&self.cluster))
     }
 }
-impl PartialOrd for Nearest {
+impl PartialOrd for Promise {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
-impl PartialEq for Nearest {
+impl PartialEq for Promise {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other).is_eq()
     }
 }
-impl Eq for Nearest {}
+impl Eq for Promise {}

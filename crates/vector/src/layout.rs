@@ -1,17 +1,22 @@
 //! Bytes on disk. All numbers are little-endian.
 //!
 //! ```text
-//! hot   META       dim, rows, clusters: u32 each
+//! hot   META       version, dim, rows, clusters: u32 each
 //!       ROTATION   sign bits
 //!       CENTROIDS  clusters * dim * f32
-//!       CLUSTERS   clusters * { rows: u32, crc of its code block: u32 }
+//!       CLUSTERS   clusters * { rows, guests, crc of its code block: u32 each }
 //! cold  CODES      one block per cluster, in cluster order
 //!       INT8       one record per row, in row order
 //!
 //! code block   add_min, add_step, rescale_step, error_step: f32 each
-//!              rows * code, then rows * { add, rescale, error: u16 }
+//!              (rows + guests) * code
+//!              (rows + guests) * { add, rescale, error: u16 }
+//!              guests * row: u32
 //! int8 record  scale: f32, rotated residual: i8 each, crc: u32
 //! ```
+//!
+//! A cluster's rows are numbered consecutively. Its guests are rows of other
+//! clusters that have a second code here, so theirs are listed.
 //!
 //! Every position follows from the row counts, so no offsets are stored that could
 //! disagree with them.
@@ -31,7 +36,7 @@ use std::borrow::Cow;
 
 use coldseek_core::{Error, Result};
 
-use crate::rabitq::Factors;
+use crate::rabitq::{CODE_BITS, Factors};
 use crate::rotation::Rotation;
 use crate::simd::{as_i8, dot_i8};
 
@@ -42,12 +47,17 @@ pub const TAG_CLUSTERS: u32 = 4;
 pub const TAG_CODES: u32 = 5;
 pub const TAG_INT8: u32 = 6;
 
+/// Raised whenever the bytes change meaning. Version 1 had no version number and no
+/// guests.
+const VERSION: u32 = 2;
+
 /// Largest supported dimension. It keeps int8 dot products inside an i32: see
 /// `RerankQuery`.
 pub const MAX_DIM: usize = 4096;
 
 const CODE_HEADER: usize = 16;
 const FACTORS: usize = 6;
+const ROW: usize = 4;
 const SCALE: usize = 4;
 const CRC: usize = 4;
 const U16_MAX: f32 = u16::MAX as f32;
@@ -66,12 +76,13 @@ pub struct Shape {
 
 impl Shape {
     pub fn to_bytes(self) -> Vec<u8> {
-        [self.dim, self.rows, self.clusters].iter().flat_map(|v| (*v as u32).to_le_bytes()).collect()
+        let counts = [self.dim, self.rows, self.clusters].map(|v| v as u32);
+        [VERSION].iter().chain(&counts).flat_map(|v| v.to_le_bytes()).collect()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let [dim, rows, clusters] = u32s(bytes)[..] else {
-            return Err(corrupt("header has the wrong size"));
+        let [VERSION, dim, rows, clusters] = u32s(bytes)[..] else {
+            return Err(corrupt(&format!("not in format version {VERSION}, so the index must be rebuilt")));
         };
         let shape = Self { dim: dim as usize, rows: rows as usize, clusters: clusters as usize };
         let sensible = shape.dim <= MAX_DIM
@@ -82,16 +93,11 @@ impl Shape {
     }
 
     pub fn code_len(&self) -> usize {
-        Rotation::padded_dim(self.dim) / 8
+        Rotation::padded_dim(self.dim) / 8 * CODE_BITS
     }
 
-    pub fn code_block_len(&self, rows: usize) -> u64 {
-        (CODE_HEADER + rows * (self.code_len() + FACTORS)) as u64
-    }
-
-    /// Where a cluster's code block starts, given its number and first row.
-    pub fn code_block_start(&self, cluster: usize, first_row: usize) -> u64 {
-        (cluster * CODE_HEADER) as u64 + first_row as u64 * (self.code_len() + FACTORS) as u64
+    pub fn code_block_len(&self, rows: usize, guests: usize) -> usize {
+        CODE_HEADER + (rows + guests) * (self.code_len() + FACTORS) + guests * ROW
     }
 
     /// Where a row's int8 record starts. The next row's start is its end.
@@ -151,45 +157,63 @@ impl FactorScale {
     }
 }
 
-pub fn write_code_block(codes: &[u8], factors: &[Factors]) -> Vec<u8> {
+/// `codes` and `factors` hold the cluster's own rows first, then its guests.
+pub fn write_code_block(codes: &[u8], factors: &[Factors], guests: &[u32]) -> Vec<u8> {
     let scale = FactorScale::fit(factors);
-    let mut out = Vec::with_capacity(CODE_HEADER + codes.len() + factors.len() * FACTORS);
+    let mut out = Vec::with_capacity(CODE_HEADER + codes.len() + factors.len() * FACTORS + guests.len() * ROW);
     for v in [scale.add_min, scale.add_step, scale.rescale_step, scale.error_step] {
         out.extend_from_slice(&v.to_le_bytes());
     }
     out.extend_from_slice(codes);
     factors.iter().for_each(|f| out.extend_from_slice(&scale.encode(f)));
+    guests.iter().for_each(|row| out.extend_from_slice(&row.to_le_bytes()));
     out
 }
 
-/// A checked view of one cluster's codes.
+/// A checked view of one cluster's codes. Positions count its own rows first, then
+/// its guests.
 pub struct CodeBlock<'a> {
     scale: FactorScale,
     codes: &'a [u8],
     code_len: usize,
     factors: &'a [[u8; FACTORS]],
+    guests: &'a [[u8; ROW]],
 }
 
 impl<'a> CodeBlock<'a> {
-    pub fn parse(bytes: &'a [u8], crc: u32, rows: usize, code_len: usize) -> Result<Self> {
-        if bytes.len() != CODE_HEADER + rows * (code_len + FACTORS) || crc32fast::hash(bytes) != crc {
+    pub fn parse(bytes: &'a [u8], shape: &Shape, crc: u32, rows: usize, guests: usize) -> Result<Self> {
+        if bytes.len() != shape.code_block_len(rows, guests) || crc32fast::hash(bytes) != crc {
             return Err(corrupt("code block checksum mismatch"));
         }
+        let code_len = shape.code_len();
         let (header, body) = bytes.split_at(CODE_HEADER);
-        let (codes, factors) = body.split_at(rows * code_len);
+        let (codes, body) = body.split_at((rows + guests) * code_len);
+        let (factors, guests) = body.split_at((rows + guests) * FACTORS);
         let [add_min, add_step, rescale_step, error_step] = f32s(header)[..] else {
             return Err(corrupt("code block header"));
         };
         let scale = FactorScale { add_min, add_step, rescale_step, error_step };
-        Ok(Self { scale, codes, code_len, factors: factors.as_chunks().0 })
+        let block = Self { scale, codes, code_len, factors: factors.as_chunks().0, guests: guests.as_chunks().0 };
+        if block.guests().any(|row| row as usize >= shape.rows) {
+            return Err(corrupt("a code belongs to a row that does not exist"));
+        }
+        Ok(block)
     }
 
-    /// The codes of the given rows, end to end. `None` means every row.
-    pub fn codes(&self, rows: Option<&[u32]>) -> Cow<'a, [u8]> {
+    pub fn guests(&self) -> impl Iterator<Item = u32> + use<'a> {
+        self.guests.iter().map(|b| u32::from_le_bytes(*b))
+    }
+
+    pub fn guest(&self, i: usize) -> u32 {
+        u32::from_le_bytes(self.guests[i])
+    }
+
+    /// The codes at the given positions, end to end. `None` means all of them.
+    pub fn codes(&self, positions: Option<&[u32]>) -> Cow<'a, [u8]> {
         let code = |i: &u32| &self.codes[*i as usize * self.code_len..(*i as usize + 1) * self.code_len];
-        match rows {
+        match positions {
             None => Cow::Borrowed(self.codes),
-            Some(rows) => Cow::Owned(rows.iter().flat_map(code).copied().collect()),
+            Some(positions) => Cow::Owned(positions.iter().flat_map(code).copied().collect()),
         }
     }
 
@@ -261,14 +285,19 @@ mod tests {
 
     proptest! {
         #[test]
-        fn code_blocks_round_trip(factors in factors()) {
-            let codes: Vec<u8> = (0..factors.len() * 8).map(|i| i as u8).collect();
-            let bytes = write_code_block(&codes, &factors);
-            let block = CodeBlock::parse(&bytes, crc32fast::hash(&bytes), factors.len(), 8).unwrap();
+        fn code_blocks_round_trip(factors in factors(), guests in 0usize..40) {
+            let guests: Vec<u32> = (0..guests.min(factors.len()) as u32).map(|i| i * 7).collect();
+            let rows = factors.len() - guests.len();
+            let shape = Shape { dim: 64, rows: 1_000, clusters: 1 };
+            let len = shape.code_len();
+            let codes: Vec<u8> = (0..factors.len() * len).map(|i| i as u8).collect();
+            let bytes = write_code_block(&codes, &factors, &guests);
+            let block = CodeBlock::parse(&bytes, &shape, crc32fast::hash(&bytes), rows, guests.len()).unwrap();
             prop_assert_eq!(&block.codes(None)[..], &codes[..]);
+            prop_assert_eq!(block.guests().collect::<Vec<_>>(), guests);
             for (i, f) in factors.iter().enumerate() {
                 let read = block.factors(i);
-                prop_assert_eq!(&block.codes(Some(&[i as u32]))[..], &codes[i * 8..(i + 1) * 8]);
+                prop_assert_eq!(&block.codes(Some(&[i as u32]))[..], &codes[i * len..(i + 1) * len]);
                 prop_assert!((read.add - f.add).abs() < 1e-4);
                 prop_assert!((read.rescale - f.rescale).abs() < 1e-4);
                 prop_assert!(read.error >= f.error - 1e-6 && read.error < f.error + 1e-4);
@@ -301,6 +330,15 @@ mod tests {
             write_record(0, &vec![0.1; Rotation::padded_dim(dim)], &mut record);
             assert_eq!(shape.record_start(5) - shape.record_start(4), record.len() as u64);
         }
+    }
+
+    #[test]
+    fn a_guest_beyond_the_last_row_is_rejected() {
+        let shape = |rows| Shape { dim: 64, rows, clusters: 1 };
+        let bytes = write_code_block(&vec![0; 2 * shape(51).code_len()], &[Factors::default(); 2], &[50]);
+        let parse = |rows| CodeBlock::parse(&bytes, &shape(rows), crc32fast::hash(&bytes), 1, 1);
+        assert!(parse(51).is_ok());
+        assert!(matches!(parse(50).err(), Some(Error::Corrupt(_))));
     }
 
     #[test]

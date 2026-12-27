@@ -5,15 +5,11 @@
 
 mod common;
 
-use std::ops::Range;
-use std::sync::Mutex;
 use std::time::Instant;
 
-use async_trait::async_trait;
-use bytes::Bytes;
-use coldseek_core::{BlobReader, MemBlobs, ScoredRow};
+use coldseek_core::ScoredRow;
 use coldseek_vector::{BuildParams, Matrix, SearchParams, exact};
-use common::{Fixture, Topics, recall, store};
+use common::{Fixture, Recorder, Topics, merged, recall, store};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
@@ -85,7 +81,7 @@ fn permitted(rows: u32, percent: u32) -> RoaringBitmap {
     (0..rows).filter(|r| (r.wrapping_mul(2_654_435_761) >> 16) * 100 < percent << 16).collect()
 }
 
-const DEFAULTS: SearchParams = SearchParams { k: K, probes: 32, rerank: 10 };
+const DEFAULTS: SearchParams = SearchParams { k: K, probes: 32, rerank: 40 };
 
 #[tokio::test]
 async fn recall_at_ten_is_high_with_and_without_a_filter() {
@@ -93,16 +89,12 @@ async fn recall_at_ten_is_high_with_and_without_a_filter() {
         let s = Setup::new(20_000, rows_per_topic, 200).await;
         let plain = measure(&s, &s.truth(None), &DEFAULTS, None).await;
         print_row(&format!("20k {name}, probes 32"), &plain);
-        assert!(plain.recall >= 0.95, "{name}: {plain:?}");
+        assert!(plain.recall >= 0.98, "{name}: {plain:?}");
 
-        // Neighbours that pass a filter are farther away, so more clusters must be probed.
         let allow = permitted(20_000, 1);
-        let truth = s.truth(Some(&allow));
-        print_row(&format!("20k {name}, 1% filter, 32"), &measure(&s, &truth, &DEFAULTS, Some(&allow)).await);
-        let wider = SearchParams { probes: 64, ..DEFAULTS };
-        let filtered = measure(&s, &truth, &wider, Some(&allow)).await;
-        print_row(&format!("20k {name}, 1% filter, 64"), &filtered);
-        assert!(filtered.recall >= 0.90, "{name}: {filtered:?}");
+        let filtered = measure(&s, &s.truth(Some(&allow)), &DEFAULTS, Some(&allow)).await;
+        print_row(&format!("20k {name}, 1% filter, 32"), &filtered);
+        assert!(filtered.recall >= 0.94, "{name}: {filtered:?}");
     }
 }
 
@@ -116,46 +108,12 @@ async fn int8_reranking_barely_limits_recall() {
     assert!(ceiling.recall >= 0.98, "{ceiling:?}");
 }
 
-/// Remembers which ranges each query asked for.
-struct Recorder<'a> {
-    blobs: &'a MemBlobs,
-    seen: Mutex<Vec<Vec<Range<u64>>>>,
-}
-
-#[async_trait]
-impl BlobReader for Recorder<'_> {
-    async fn read_ranges(&self, key: &str, ranges: &[Range<u64>]) -> coldseek_core::Result<Vec<Bytes>> {
-        self.seen.lock().unwrap().push(ranges.to_vec());
-        self.blobs.read_ranges(key, ranges).await
-    }
-}
-
-/// `(requests, KB)` per query if ranges at most `gap` bytes apart were fetched together.
-fn merged(queries: &[Vec<Range<u64>>], gap: u64) -> (f64, f64) {
-    let (mut requests, mut bytes) = (0u64, 0u64);
-    for ranges in queries {
-        let mut sorted = ranges.clone();
-        sorted.sort_by_key(|r| r.start);
-        let mut end = None;
-        for r in sorted {
-            match end.filter(|e| r.start <= e + gap) {
-                Some(e) => bytes += r.end - e,
-                None => (requests, bytes) = (requests + 1, bytes + r.end - r.start),
-            }
-            end = Some(r.end);
-        }
-    }
-    let n = queries.len() as f64;
-    (requests as f64 / n, bytes as f64 / 1024.0 / n)
-}
-
 async fn print_requests(s: &Setup) {
-    let recorder = || Recorder { blobs: &s.fixture.blobs, seen: Mutex::default() };
-    let (codes, rerank) = (recorder(), recorder());
+    let (codes, rerank) = (Recorder::new(&s.fixture.blobs), Recorder::new(&s.fixture.blobs));
     for q in 0..s.queries.rows() {
         s.fixture.index.search(&codes, &rerank, s.queries.row(q), &DEFAULTS, None).await.unwrap();
     }
-    let (codes, rerank) = (codes.seen.into_inner().unwrap(), rerank.seen.into_inner().unwrap());
+    let (codes, rerank) = (codes.queries(), rerank.queries());
     for gap_kb in [0, 4, 16, 64, 256, 1024] {
         let ((cr, ck), (rr, rk)) = (merged(&codes, gap_kb << 10), merged(&rerank, gap_kb << 10));
         println!(
@@ -194,12 +152,12 @@ async fn sweep(rows: usize, rows_per_topic: usize) {
         let p = SearchParams { probes, ..DEFAULTS };
         print_row(&format!("probes {probes}"), &measure(&s, &truth, &p, None).await);
     }
-    for rerank in [2, 5, 20] {
+    for rerank in [20, 80, 160] {
         let p = SearchParams { rerank, ..DEFAULTS };
         print_row(&format!("probes 32, rerank {rerank}"), &measure(&s, &truth, &p, None).await);
     }
-    let everything = SearchParams { k: K, probes: usize::MAX, rerank: 1000 };
-    print_row("every cluster, rerank 1000", &measure(&s, &truth, &everything, None).await);
+    let everything = SearchParams { k: K, probes: usize::MAX, rerank: 10_000 };
+    print_row("every cluster, rerank 10,000", &measure(&s, &truth, &everything, None).await);
     print_requests(&s).await;
 
     for percent in [10, 1] {
