@@ -6,7 +6,7 @@ before you open the answer.
 
 ## 1. The one rule
 
-All data lives in object storage (S3, or Cloudflare R2). A server holds copies in
+All data lives in object storage, in any service that speaks the S3 protocol. A server holds copies in
 memory and nothing else, so any server can be killed at any moment.
 
 Object storage makes that hard. It has no append, no locks and no transactions, and
@@ -58,8 +58,9 @@ unpleasant, but it's true, and "failed" might not be.
 
 <details><summary>Answer</summary>
 
-R2 counts a list as an expensive operation: a million are free each month, against ten
-million reads. Positions have no gaps, so the first missing one marks the end.
+Listing is slower, and services count it as an expensive operation: Cloudflare R2 gives
+away ten million reads a month, but only a million lists. Positions have no gaps, so the
+first missing one marks the end.
 </details>
 
 ## 3. A search
@@ -205,6 +206,7 @@ These are real mistakes that testing and review found during development:
 | A server set to the wrong vector size accepted writes that broke every later search | review |
 | The query trace showed 7 requests where storage had served 16 | a test that counts at the store |
 | A cleanup test passed although nothing was cleaned up | planting a bug |
+| A test for simultaneous writers raced them once, which a broken service can pass by luck | running it against one |
 
 **Question.** The simulator uses a single thread. Which bugs can it never find?
 
@@ -212,12 +214,44 @@ These are real mistakes that testing and review found during development:
 
 Real data races and lock problems between threads, anything that depends on a large
 amount of data, and any way in which the real service behaves differently from the fake.
-Rust's compiler rules out most of the first kind. The storage tests also run against a
-real S3 server for the last.
+Rust's compiler rules out most of the first kind. For the last, the storage tests also
+run against real services, which is how the next section came about.
 </details>
 
-## 8. Known limits
+## 8. When the storage breaks its promise
 
+Code: `crates/storage/src/conditional.rs`, `crates/storage/tests/s3.rs`
+
+Step 2 of a write relies on create-if-absent: if two servers want the same position,
+exactly one gets it. MinIO keeps that promise. The demo's data is in a Hugging Face
+Storage Bucket, which accepts the same conditions. One after another, they work.
+
+At the same moment, they don't. In December 2026 two simultaneous writers were *both*
+told that they had created the object in 24 of 40 rounds. For replacing an object only
+if it hasn't changed, it was 16 of 25. One of the two writes is then gone, although its
+writer was told it is safe. It looks as if the service checks first and writes later.
+
+The other promises held: a read always returned the newest version, and a new object was
+visible at once.
+
+No protocol on top of such a store is safe with several writers. So
+`S3_ATOMIC_WRITES=false` makes the server send conditional writes one at a time. That
+is correct for one server and wrong for two, which is why it prints a warning.
+
+**Question.** The server waits for each conditional write to end, even if the caller has
+given up on it. Why isn't it enough to wait until the caller is gone?
+
+<details><summary>Answer</summary>
+
+Giving up on a request doesn't stop it. The service may still be between its check and
+its write. If the next write started now, the two would overlap again.
+</details>
+
+## 9. Known limits
+
+- On storage without atomic conditional writes, only one server may write. During a
+  deployment the old and the new server overlap for a moment, so nothing should be
+  written then.
 - Files uploaded by a compaction that crashed are never removed. They cost space, not
   correctness.
 - Each server indexes the unindexed end of the log for itself.
