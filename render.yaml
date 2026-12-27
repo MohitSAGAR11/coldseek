@@ -25,6 +25,10 @@ services:
       # What Hugging Face asks for. R2 and Tigris call theirs "auto".
       - key: S3_REGION
         value: us-east-1
+      # Hugging Face can let two conditional writes at once both succeed. Taking turns
+      # is right on any service, as long as this is the only server that writes.
+      - key: S3_ATOMIC_WRITES
+        value: "false"
       # Entered once in the Render dashboard, never stored in this file.
       - key: S3_ENDPOINT
         sync: false

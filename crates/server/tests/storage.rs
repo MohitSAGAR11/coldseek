@@ -10,7 +10,7 @@ use std::{
 
 use axum::{Router, http::StatusCode, response::IntoResponse, routing::get};
 use coldseek_server::meter::{Meter, MeteredStore};
-use object_store::{ClientOptions, ObjectStore, ObjectStoreExt, RetryConfig, aws::AmazonS3Builder, path::Path};
+use object_store::{ClientOptions, ObjectStoreExt, RetryConfig, aws::AmazonS3Builder, path::Path};
 use prometheus_client::metrics::counter::Counter;
 use tokio::net::TcpListener;
 

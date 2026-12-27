@@ -15,7 +15,7 @@ How it gets past the server's limits, which stay as they ship:
     X-Forwarded-For. That works only because nothing sits in front of the
     container here. A hosting proxy appends the real address, and the server
     reads the list from that end.
-  * The monthly budget: its two numbers are ordinary settings, raised here.
+  * The caps on storage and traffic: ordinary settings, raised here.
 
 The cache fills slowly on a tenth of a CPU. To see the most memory the server ever
 uses, run `--only filling` with a larger --cpus.
@@ -150,6 +150,7 @@ class Server:
             "--env", f"COLDSEEK_NAMESPACE={o.namespace}",
             "--env", f"COLDSEEK_STORAGE_READS_PER_MONTH={UNLIMITED}",
             "--env", f"COLDSEEK_BYTES_SENT_PER_MONTH={UNLIMITED}",
+            "--env", f"COLDSEEK_STORAGE_READS_PER_5_MINUTES={UNLIMITED}",
             *(part for setting in o.env for part in ("--env", setting)),
             "--publish", f"127.0.0.1:{o.port}:8080",
             o.image,

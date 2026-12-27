@@ -75,8 +75,11 @@ before it reports the failure.
 **The ledger.** `usage/YYYY-MM.json` in the bucket holds what the month and the day have
 used so far, and nothing about visitors. Before the server uses anything, it adds the next
 portion to the ledger with a compare-and-swap. Then it spends that from memory. So the caps
-hold through any number of restarts and with several servers, and it doesn't matter how
-fast the budget is used. Days and months are in UTC.
+hold through any number of restarts, and it doesn't matter how fast the budget is used.
+They also hold with several servers, if the storage lets only one of two simultaneous
+conditional writes succeed. Hugging Face didn't in December 2026. There, two servers that
+overlap during a deployment can lose a portion from the ledger if they write at the same
+moment. Days and months are in UTC.
 
 - **Everything counts**, whoever caused it: the store counts its reads, and
   `/proc/net/dev` has every byte the container sent, with handshakes, acknowledgements,
@@ -146,6 +149,7 @@ The document id is the arXiv id. The page links to `https://arxiv.org/abs/{id}`.
 
 `COLDSEEK_STORE` (`s3`, `memory`, `local:<path>`), `S3_ENDPOINT`, `S3_BUCKET`,
 `S3_REGION` (default `auto`), `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`,
+`S3_ATOMIC_WRITES` (default true, false if conditional writes have to take turns),
 `S3_ALLOW_HTTP` (tests only), `COLDSEEK_ADMIN_TOKEN` (writes and `/metrics` are disabled when unset),
 `COLDSEEK_MODEL_DIR`, `COLDSEEK_DIM` (default 256), `COLDSEEK_CACHE_MB` (default 128),
 `COLDSEEK_CORS_ORIGIN`, `COLDSEEK_NAMESPACE` (opened at startup, searched by the MCP tool, and the only one
