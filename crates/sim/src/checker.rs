@@ -47,9 +47,13 @@ struct Search {
 }
 
 pub fn check(history: &History) -> Verdict {
-    if let Some(problem) = out_of_order(history) {
-        return Verdict::Violation(problem);
+    match (explainable(history), out_of_order(history)) {
+        (Verdict::Linearizable, Some(problem)) => Verdict::Violation(problem),
+        (verdict, _) => verdict,
     }
+}
+
+fn explainable(history: &History) -> Verdict {
     let relevant = || history.ops.iter().filter(|op| op.is_certain() || op.is_write());
     let observed = observed(history);
     let seen = |op: &&Op| match &op.call {
