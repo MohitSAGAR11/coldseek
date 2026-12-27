@@ -1,7 +1,15 @@
 # Coldseek
 
-A search engine that keeps all of its data in object storage. Servers hold only a
+**A search engine that keeps all of its data in object storage.** Servers hold only a
 cache, so any of them can be killed at any moment without losing a write.
+
+<p align="center">
+  <a href="https://cdn.jsdelivr.net/gh/MohitSAGAR11/coldseek@b587946daa6b09793e7c3b0fe76982c50fbb5ab4/docs/demo.mp4">
+    <img src="docs/demo.gif" alt="Animated demo. The search page runs on a server that stands on object storage. The command docker kill stops the server, and the index stays in storage. A new, empty server starts, and the same search returns the same ten papers after three round trips to storage and 4.3 MB read out of 2.14 GB. Then: 100,000 simulated runs, 896,337 server crashes, 2,181,524 saved writes, none lost." width="800">
+  </a>
+  <br>
+  <sub><a href="https://cdn.jsdelivr.net/gh/MohitSAGAR11/coldseek@b587946daa6b09793e7c3b0fe76982c50fbb5ab4/docs/demo.mp4"><b>Watch it with sound</b></a> (22 seconds)</sub>
+</p>
 
 It combines keyword search (BM25) with vector search, filters by attributes, and shows
 for every query which storage requests it made. The demo searches 1,096,692 computer
@@ -9,19 +17,35 @@ science papers from arXiv.
 
 <!-- live: add the demo link once it is deployed -->
 
-## Why
+## How it works
 
-Search engines usually keep their index on local disks or in memory, which costs money
-even when nobody searches, and needs replicas so that a dead server loses nothing.
-Object storage is cheap and already replicated. It is also slow, and has no append, no
-locks and no transactions. This project is about getting correct and reasonably fast
-search out of that.
+```mermaid
+flowchart LR
+    client([Client]) -->|"write or search"| server["<b>Server</b><br/>holds only a cache"]
+    subgraph storage["Object storage: all of the data"]
+        log["<b>Log</b><br/>new writes, in batches"]
+        manifest["<b>Manifest</b><br/>says which files count"]
+        index["<b>Index files</b><br/>never change once written"]
+    end
+    server -->|"stores a write before it replies"| log
+    server -->|"checks for news"| manifest
+    server -->|"reads in at most 3 rounds"| index
+    log -.->|"compaction"| index
+```
 
 - **Writes** go to a log in object storage. They are acknowledged once stored, and can
   be found by the next search.
 - **Searches** take at most three rounds of storage requests once an index is open.
 - **Compaction** turns the log into immutable index files and publishes them with one
   atomic swap. Several servers may do it at once.
+
+### Why build it this way
+
+Search engines usually keep their index on local disks or in memory, which costs money
+even when nobody searches, and needs replicas so that a dead server loses nothing.
+Object storage is cheap and already replicated. It is also slow, and has no append, no
+locks and no transactions. This project is about getting correct and reasonably fast
+search out of that.
 
 [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md) explains how each part works and why, with a
 question after each section. [docs/DESIGN.md](docs/DESIGN.md) lists the invariants, the
@@ -30,6 +54,13 @@ API and the limits.
 ## Results
 
 Measured on a Windows laptop with the index on its local disk, unless noted otherwise.
+
+### The kill test
+
+The video shows a real run with the full index and a local MinIO as the storage. In six
+kills out of six, a new server with an empty disk returned the same ten papers in the
+same order. Once the index was open, the first search made 3 round trips and read 4.3 MB
+of 2.14 GB. Opening the index took 8 to 24 seconds, which the video skips.
 
 ### Accuracy
 
