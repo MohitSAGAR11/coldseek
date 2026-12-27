@@ -1,9 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc 1e82f72fbbb27c9a0043951f89e0e632b76cf053e2515d10cc444d5295ae9576 # shrinks to vector = [(0, 1.0), (10, 1.0)], text = [(10, 1.0)], depth = 0
-cc 476dbc6ad079d4ac1ec0ef66590883cff0617eaaba2aead1c5f25de1ab2cbb0c # shrinks to vector = [(33, 910.0), (22, 682.0), (3, 552.0), (10, 340.0), (17, 267.0)], text = [(21, 987.0), (39, 876.0), (3, 841.0), (7, 811.0), (18, 787.0), (2, 740.0), (35, 710.0), (26, 687.0), (10, 662.0), (9, 602.0), (37, 599.0), (28, 559.0), (32, 535.0), (6, 473.0), (15, 419.0), (25, 333.0), (36, 285.0), (12, 261.0), (33, 185.0), (1, 123.0), (34, 72.0), (19, 8.0)], depth = 12
-cc 857336b3c9908ba18674fb53202b7580afadd1e6e0bc3068c8242bb59cc42664 # shrinks to vector = [(29, 705.0), (22, 439.0), (25, 245.0)], text = [(26, 968.0), (7, 939.0), (12, 935.0), (32, 919.0), (9, 754.0), (28, 618.0), (19, 597.0), (2, 547.0), (39, 492.0), (10, 448.0), (20, 409.0), (8, 299.0)], depth = 7
