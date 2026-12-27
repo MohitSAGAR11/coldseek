@@ -3,12 +3,14 @@
 //! Scoring raw text would tokenize every tail document again on every query. The
 //! ordinary index gives bit-identical scores and does that work only once.
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use coldseek_core::{BlobReader, Error, FileRef, Result};
 use coldseek_text::TextIndex;
+
+use crate::{Env, snapshot::Snapshot};
 
 pub struct TailText {
     pub index: TextIndex,
@@ -16,8 +18,12 @@ pub struct TailText {
 }
 
 impl TailText {
-    pub async fn build(docs: &[(&str, &str)]) -> Result<Self> {
-        let built = coldseek_text::build_text(docs)?;
+    pub async fn build(snap: Arc<Snapshot>, env: &Env) -> Result<Self> {
+        let index = move || {
+            let docs: Vec<_> = snap.tail_docs().map(|d| (d.title.as_str(), d.text.as_str())).collect();
+            coldseek_text::build_text(&docs)
+        };
+        let built = env.off_thread(index).await?;
         let meta = FileRef { key: "tail".into(), len: built.bytes.len() as u64, hot_len: built.hot_len };
         let file = InMemory(built.bytes);
         Ok(Self { index: TextIndex::open(&file, &meta).await?, file })
