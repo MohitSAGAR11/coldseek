@@ -208,7 +208,7 @@ async fn coldseek(
         access: "REST, one keep-alive connection",
         load_ms: None,
         load_and_index_ms: None,
-        settings: json!({"index": "IVF with 1-bit codes, reranked with int8 vectors"}),
+        settings: json!({"index": "IVF with 2-bit codes, reranked with int8 vectors"}),
         sweep: work.sweep("probes", probes, async |_| Ok(()), search).await?,
         memory: container.map(docker::container_memory).transpose()?,
         disk_bytes: None,
