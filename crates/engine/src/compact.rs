@@ -3,14 +3,17 @@
 //! Nothing here is visible until the manifest swap. If another server compacts
 //! first, the swap fails and this attempt's files are discarded.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{Arc, atomic::Ordering::Relaxed},
+};
 
 use coldseek_core::{Document, Error, FileRef, Manifest, Result, SegmentMeta, manifest::Retired};
 use roaring::RoaringBitmap;
 
 use crate::{
-    Env,
-    namespace::{NamespaceState, replaced},
+    EngineConfig, Env,
+    namespace::NamespaceState,
     objects, raw,
     segment::{self, BuiltSegment},
     snapshot::{LiveSegment, Snapshot, build_tombstones},
@@ -31,7 +34,7 @@ struct Plan<'a> {
     keep: Vec<&'a LiveSegment>,
 }
 
-pub async fn compact(state: &NamespaceState) -> Result<CompactReport> {
+pub async fn compact(state: &Arc<NamespaceState>) -> Result<CompactReport> {
     let _one_at_a_time = state.compacting.lock().await;
     let snap = state.latest().await?;
     let plan = plan(&snap, state);
@@ -39,7 +42,11 @@ pub async fn compact(state: &NamespaceState) -> Result<CompactReport> {
         return Ok(CompactReport::default());
     }
 
-    let docs = gather(state, &snap, &plan).await?;
+    let writes_seen = state.unindexed.load(Relaxed);
+    let docs = match gather(state, &snap, &plan).await {
+        Ok(docs) => docs,
+        Err(e) => return Err(state.explain_missing(e, snap.manifest.epoch).await),
+    };
     let documents_written = docs.len() as u64;
     let mut uploaded = Vec::new();
     let next = match prepare(state, &snap, &plan, docs, &mut uploaded).await {
@@ -63,6 +70,12 @@ pub async fn compact(state: &NamespaceState) -> Result<CompactReport> {
 
     let from = snap.manifest.wal_floor.saturating_sub(WAL_RESWEEP).max(1);
     objects::delete_all(&state.store, (from..next.wal_floor).map(|seq| state.ns.wal(seq))).await;
+    state.unindexed.fetch_sub(writes_seen, Relaxed);
+    // Without this, a server that only writes would still count from the view it
+    // had before, and compact again after a single write.
+    if let Err(e) = state.latest().await {
+        tracing::warn!(ns = state.ns.as_str(), error = %e, "compacted, but the new view didn't load");
+    }
     Ok(CompactReport {
         documents_written,
         segments_merged: plan.merge.len() as u32,
@@ -74,7 +87,7 @@ pub async fn compact(state: &NamespaceState) -> Result<CompactReport> {
 /// reply lost, and then been built upon by another server, whose manifest names
 /// our files. So a file is deleted only if the current manifest doesn't use it.
 /// A swap still in flight cannot land later, since the version it expects is gone.
-async fn discard_unreferenced(state: &NamespaceState, uploaded: Vec<String>) {
+pub async fn discard_unreferenced(state: &NamespaceState, uploaded: Vec<String>) {
     let Ok(Some((current, _))) = state.manifests.load().await else {
         return;
     };
@@ -83,14 +96,34 @@ async fn discard_unreferenced(state: &NamespaceState, uploaded: Vec<String>) {
     objects::delete_all(&state.store, uploaded.into_iter().filter(|key| !in_use.contains(key))).await;
 }
 
+/// Merges the smallest segments, as many as fit. Everything merged is in memory at
+/// once, together with the tail.
 fn plan<'a>(snap: &'a Snapshot, state: &NamespaceState) -> Plan<'a> {
-    let small = |s: &&LiveSegment| s.meta.raw.is_some() && s.meta.rows <= state.cfg.merge_max_rows;
-    let (merge, keep): (Vec<_>, Vec<_>) = snap.segments.iter().partition(small);
-    if merge.len() >= state.cfg.merge_fanin {
-        Plan { merge, keep }
-    } else {
-        Plan { merge: Vec::new(), keep: snap.segments.iter().collect() }
+    let live = |s: &LiveSegment| u64::from(s.meta.rows) - s.dead.len();
+    let small = |s: &&LiveSegment| s.meta.raw.is_some() && live(s) <= mergeable(&state.cfg);
+    let mut merge: Vec<&LiveSegment> = snap.segments.iter().filter(small).collect();
+    if merge.len() < state.cfg.merge_fanin {
+        merge.clear();
     }
+    merge.sort_by_key(|s| live(s));
+    let mut room = u64::from(state.cfg.merge_max_rows).saturating_sub(snap.tail_docs().len() as u64);
+    let fitting = merge.iter().take_while(|s| {
+        let left = room.checked_sub(live(s));
+        room = left.unwrap_or(0);
+        left.is_some()
+    });
+    merge.truncate(fitting.count());
+    if merge.len() < state.cfg.merge_fanin.min(2) {
+        merge.clear();
+    }
+    let merged: HashSet<&str> = merge.iter().map(|s| s.meta.id.as_str()).collect();
+    let keep = snap.segments.iter().filter(|s| !merged.contains(s.meta.id.as_str())).collect();
+    Plan { merge, keep }
+}
+
+/// The most rows a segment may have to be merged again. Two always fit.
+pub fn mergeable(cfg: &EngineConfig) -> u64 {
+    u64::from(cfg.merge_max_rows / 2)
 }
 
 /// Live documents from the tail and from every segment being merged.
@@ -102,8 +135,7 @@ async fn gather(state: &NamespaceState, snap: &Snapshot, plan: &Plan<'_>) -> Res
         let mut rows = RoaringBitmap::new();
         rows.insert_range(0..s.meta.rows);
         let rows: Vec<u32> = (rows - &s.dead).into_iter().collect();
-        let (matrix, stored) =
-            futures::try_join!(raw::read_all(&reader, file), s.open.docs.fetch(&reader, &rows)).map_err(replaced)?;
+        let (matrix, stored) = futures::try_join!(raw::read_all(&reader, file), s.open.docs.fetch(&reader, &rows))?;
         docs.extend(rows.iter().zip(stored).map(|(&row, d)| Document {
             id: d.id,
             vector: matrix.row(row as usize).to_vec(),
@@ -135,10 +167,9 @@ async fn prepare(
         retired.extend(replaced);
     }
     if !docs.is_empty() {
-        let (dim, keep_raw) = (snap.manifest.dim as usize, docs.len() as u64 <= u64::from(state.cfg.merge_max_rows));
+        let (dim, keep_raw) = (snap.manifest.dim as usize, docs.len() as u64 <= mergeable(&state.cfg));
         let built = build_off_thread(&state.env, docs, dim, keep_raw).await?;
-        let meta = segment::upload(&state.store, &state.ns, state.env.random_id(), built).await?;
-        uploaded.extend(segment::keys(&meta));
+        let meta = segment::upload(&state.store, &state.ns, state.env.random_id(), built, uploaded).await?;
         segments.push(meta);
     }
 
@@ -176,8 +207,8 @@ async fn with_tombstones(
     let file = build_tombstones(&s.dead)?;
     let key = state.ns.segment_file(&s.meta.id, &format!("tombstones-{:032x}", state.env.random_id()));
     let meta = FileRef { key: key.clone(), len: file.bytes.len() as u64, hot_len: file.hot_len };
+    uploaded.push(key.clone());
     objects::put(&state.store, &key, file.bytes).await?;
-    uploaded.push(key);
     let replaced = s.meta.tombstones.as_ref().map(|f| f.key.clone());
     Ok((SegmentMeta { tombstones: Some(meta), ..s.meta.clone() }, replaced))
 }

@@ -14,7 +14,7 @@ use coldseek_storage::ManifestVersion;
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
-use crate::{segment::OpenSegment, tail_text::TailText};
+use crate::{Env, segment::OpenSegment, tail_text::TailText};
 
 const ROWS: u32 = 1;
 
@@ -85,15 +85,21 @@ impl Snapshot {
     }
 
     /// `None` when there is nothing unindexed. Rows are positions in the tail.
-    pub async fn tail_text(&self) -> Result<Option<&TailText>> {
+    ///
+    /// Built in its own task, so that a caller who gives up doesn't waste the work.
+    pub async fn tail_text(self: &Arc<Self>, env: &Env) -> Result<Option<&TailText>> {
         if self.live.is_empty() {
             return Ok(None);
         }
-        let build = || async {
-            let docs: Vec<_> = self.tail_docs().map(|d| (d.title.as_str(), d.text.as_str())).collect();
-            TailText::build(&docs).await
-        };
-        self.tail_text.get_or_try_init(build).await.map(Some)
+        if !self.tail_text.initialized() {
+            let (snap, env) = (self.clone(), env.clone());
+            let build = async move {
+                let docs = snap.clone();
+                snap.tail_text.get_or_try_init(|| TailText::build(docs, &env)).await.map(|_| ())
+            };
+            tokio::spawn(build).await.map_err(Error::storage)??;
+        }
+        Ok(self.tail_text.get())
     }
 
     pub fn documents(&self) -> u64 {
