@@ -57,7 +57,8 @@ pub struct Args {
     /// Docker container of that server, to read its memory use.
     #[arg(long)]
     pub coldseek_container: Option<String>,
-    #[arg(long, value_delimiter = ',', default_values_t = [2, 4, 8, 16, 32, 64, 128, 256])]
+    /// The server refuses more than 128.
+    #[arg(long, value_delimiter = ',', default_values_t = [2, 4, 8, 16, 32, 64, 128])]
     pub probes: Vec<usize>,
     #[command(flatten)]
     pub docker: DockerArgs,
