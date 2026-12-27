@@ -247,10 +247,11 @@ async fn clones_share_a_trace_timed_from_the_start_of_the_query() {
 #[tokio::test(start_paused = true)]
 async fn concurrent_requests_are_capped() {
     let (store, cache) = cache(LEN).await;
+    store.inner.put(&Path::from("long"), vec![0u8; (40 * 256 * KIB) as usize].into()).await.unwrap();
     slow(&store, Duration::from_secs(1));
-    let scattered: Vec<_> = (0..40).map(|i| i * 100 * KIB..i * 100 * KIB + 10).collect();
+    let scattered: Vec<_> = (0..40).map(|i| i * 256 * KIB..i * 256 * KIB + 10).collect();
     let reader = cache.reader(false);
-    reader.read_ranges("seg", &scattered).await.unwrap();
+    reader.read_ranges("long", &scattered).await.unwrap();
     let r = only(&reader);
     assert_eq!((r.requests, r.took_us / 1_000_000), (40, 2), "40 requests, at most 32 at a time");
 }

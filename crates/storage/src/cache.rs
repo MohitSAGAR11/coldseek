@@ -17,7 +17,10 @@ use crate::retry::{share, storage_error};
 
 /// Ranges closer together than this are fetched as one, because the unwanted
 /// bytes cost less than another request.
-const MAX_GAP: u64 = 64 << 10;
+///
+/// For vector searches over a million papers, 128 KB instead of 64 took 11% fewer
+/// requests and 13% more bytes. 256 KB would have saved another 10% for 19%.
+const MAX_GAP: u64 = 128 << 10;
 /// Ranges are not joined into requests larger than this.
 const MAX_JOINED: u64 = 8 << 20;
 /// Requests in flight at once, over all queries.
