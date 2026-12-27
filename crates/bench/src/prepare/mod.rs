@@ -16,6 +16,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use coldseek_core::AttrValue;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -45,6 +46,13 @@ pub struct Args {
     /// How many papers to hold out as queries.
     #[arg(long, default_value_t = 1000)]
     pub queries: usize,
+    /// Keep only papers listed in one of these categories. "stat.ML" means that
+    /// one, "cs" means every category that starts with "cs.".
+    #[arg(long, value_delimiter = ',')]
+    pub category: Vec<String>,
+    /// Name of the output files. Made from the limit if not given.
+    #[arg(long)]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -59,6 +67,8 @@ struct Counts {
     source_lines: u64,
     rejected: BTreeMap<Reject, Rejected>,
     duplicate_ids: u64,
+    /// Fine, but in none of the categories asked for.
+    outside_categories: u64,
     usable: u64,
 }
 
@@ -76,6 +86,8 @@ struct Meta {
     schema: u32,
     created_utc: String,
     source: source::SourceInfo,
+    /// Empty means all.
+    categories: Vec<String>,
     counts: Counts,
     documents: OutputFile,
     queries: OutputFile,
@@ -85,36 +97,54 @@ pub fn run(args: &Args) -> Result<()> {
     std::fs::create_dir_all(&args.out)?;
     let source = Source::open(&args.input)?;
     eprintln!("pass 1 of 2: reading {} ({} bytes)", source.info.entry, source.info.entry_bytes);
-    let (papers, mut counts) = survey(&source)?;
+    let (papers, mut counts) = survey(&source, &args.category)?;
     let selection = sample::select(papers, args.limit, args.queries)?;
     counts.duplicate_ids = selection.duplicates;
     counts.usable -= selection.duplicates;
 
-    let name = match args.limit {
-        Some(n) => format!("papers-{}", short_count(n)),
-        None => "papers-all".into(),
+    let name = match (&args.name, args.limit) {
+        (Some(name), _) => name.clone(),
+        (None, Some(n)) => format!("papers-{}", short_count(n)),
+        (None, None) => "papers-all".into(),
     };
     eprintln!("pass 2 of 2: writing {} papers to {name}.jsonl", selection.docs.len());
     let docs_path = args.out.join(format!("{name}.jsonl"));
     let (documents, queries) =
         write_selected(&source, &selection, &docs_path, &args.out.join(format!("{name}.queries.jsonl")))?;
 
-    let meta = Meta { schema: 1, created_utc: report::now_utc(), source: source.info, counts, documents, queries };
+    let meta = Meta {
+        schema: 1,
+        created_utc: report::now_utc(),
+        source: source.info,
+        categories: args.category.clone(),
+        counts,
+        documents,
+        queries,
+    };
     let meta_path = meta_path(&docs_path);
     std::fs::write(&meta_path, serde_json::to_vec_pretty(&meta)?)?;
     println!("{}", serde_json::to_string_pretty(&meta)?);
     Ok(())
 }
 
-fn survey(source: &Source) -> Result<(Vec<(u128, u32)>, Counts)> {
+/// Whether a paper is in any of the wanted categories. No wish means all are fine.
+fn wanted(doc: &DocRow, categories: &[String]) -> bool {
+    let Some(AttrValue::List(listed)) = doc.attrs.get("categories") else { return categories.is_empty() };
+    let within =
+        |have: &str, want: &str| have.strip_prefix(want).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+    categories.is_empty() || listed.iter().any(|have| categories.iter().any(|want| within(have, want)))
+}
+
+fn survey(source: &Source, categories: &[String]) -> Result<(Vec<(u128, u32)>, Counts)> {
     let mut papers = Vec::new();
     let mut counts = Counts::default();
     source.for_each_line(
-        |_, line| parse_record(line).map(|doc| id_hash(&doc.id)),
+        |_, line| parse_record(line).map(|doc| wanted(&doc, categories).then(|| id_hash(&doc.id))),
         |line, parsed| {
             counts.source_lines += 1;
             match parsed {
-                Ok(hash) => papers.push((hash, line)),
+                Ok(Some(hash)) => papers.push((hash, line)),
+                Ok(None) => counts.outside_categories += 1,
                 Err(reason) => {
                     let seen = counts.rejected.entry(reason).or_default();
                     seen.count += 1;
@@ -237,7 +267,8 @@ mod tests {
     fn prepare(dir: &Path, limit: usize) -> (Vec<String>, Vec<String>, serde_json::Value) {
         let input = dir.join("in.zip");
         source::tests::write_zip(&input, snapshot(500).as_bytes());
-        run(&Args { input, out: dir.to_owned(), limit: Some(limit), queries: 20 }).unwrap();
+        run(&Args { input, out: dir.to_owned(), limit: Some(limit), queries: 20, category: vec![], name: None })
+            .unwrap();
         let docs_path = dir.join(format!("papers-{limit}.jsonl"));
         let docs = read_rows::<DocRow>(&docs_path).unwrap().map(|d| d.unwrap().id).collect();
         let queries = read_rows::<QueryRow>(&docs_path.with_extension("queries.jsonl")).unwrap();
@@ -269,6 +300,31 @@ mod tests {
         assert_eq!(meta["counts"]["duplicate_ids"], 1);
         assert_eq!(meta["counts"]["rejected"]["invalid_json"]["count"], 1);
         assert_eq!(meta["counts"]["rejected"]["invalid_json"]["example_lines"], serde_json::json!([4]));
+    }
+
+    #[test]
+    fn only_papers_in_the_wanted_categories_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let listed = ["cs.DB", "math.CO cs.LG", "stat.ML", "stat.ME", "csx.AB", "math.CO"];
+        let record = |i: usize| {
+            snapshot(30).lines().nth(i).unwrap().replace("\"cs.DB\"", &format!("\"{}\"", listed[i % listed.len()]))
+        };
+        // Line 3 of the snapshot is broken on purpose.
+        let lines: Vec<String> = (6..30).map(record).collect();
+        let input = dir.path().join("in.zip");
+        source::tests::write_zip(&input, lines.join("\n").as_bytes());
+        let category = vec!["cs".into(), "stat.ML".into()];
+        let (out, name) = (dir.path().to_owned(), Some("some".into()));
+        run(&Args { input, out, limit: None, queries: 2, category, name }).unwrap();
+
+        let docs_path = dir.path().join("some.jsonl");
+        let docs: Vec<DocRow> = read_rows(&docs_path).unwrap().map(|d| d.unwrap()).collect();
+        assert_eq!(docs.len(), 10, "24 papers, half of them wanted, 2 held out");
+        let kept = [AttrValue::Str("cs.DB".into()), AttrValue::Str("math.CO".into()), AttrValue::Str("stat.ML".into())];
+        assert!(docs.iter().all(|d| kept.contains(&d.attrs["primary"])));
+        let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(meta_path(&docs_path)).unwrap()).unwrap();
+        assert_eq!(meta["counts"]["outside_categories"], 12);
+        assert_eq!(meta["categories"], serde_json::json!(["cs", "stat.ML"]));
     }
 
     #[test]
