@@ -186,6 +186,48 @@ async fn fresh_readers_ignore_and_do_not_fill_the_cache() {
     assert_eq!((only(&fresh).requests, only(&fresh).cache_hits), (1, 0));
 }
 
+/// Small blocks just near enough to be joined, over nearly the whole object.
+fn sparse() -> Vec<std::ops::Range<u64>> {
+    (0..LEN / (50 * KIB)).map(|i| i * 50 * KIB..i * 50 * KIB + 300).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn results_do_not_keep_the_gaps_between_them_in_memory() {
+    for fresh in [true, false] {
+        let (store, cache) = cache(LEN).await;
+        let reader = cache.reader(fresh);
+        let blocks = reader.read_ranges("seg", &sparse()).await.unwrap();
+        assert!(store.held.most() as u64 > LEN * 9 / 10, "the ranges should have been joined");
+        assert_eq!(store.held.now(), 0, "fresh: {fresh}");
+        for (block, range) in blocks.iter().zip(sparse()) {
+            assert_eq!(*block, content().slice(range.start as usize..range.end as usize));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn responses_in_memory_are_bounded_over_all_queries() {
+    let (store, cache) = cache(LEN).await;
+    slow(&store, Duration::from_millis(50));
+    let queries: Vec<_> = (0..24).map(|_| cache.reader(true)).collect();
+    let ranges = sparse();
+    for result in futures::future::join_all(queries.iter().map(|q| q.read_ranges("seg", &ranges))).await {
+        result.unwrap();
+    }
+    let most = store.held.most() as u64;
+    assert!((16 << 20..=32 << 20).contains(&most), "{most} bytes, of {} asked for", 24 * LEN);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_range_larger_than_the_memory_for_responses_is_still_readable() {
+    let (store, cache) = cache(0).await;
+    let size = 40 << 20;
+    store.inner.put(&Path::from("huge"), vec![7u8; size].into()).await.unwrap();
+    let block = cache.reader(true).read_range("huge", 0..size as u64).await.unwrap();
+    assert_eq!((block.len(), block[size - 1]), (size, 7));
+    assert_eq!(store.held.most(), size);
+}
+
 #[tokio::test(start_paused = true)]
 async fn clones_share_a_trace_timed_from_the_start_of_the_query() {
     let (store, cache) = cache(LEN).await;

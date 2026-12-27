@@ -22,6 +22,13 @@ const MAX_GAP: u64 = 64 << 10;
 const MAX_JOINED: u64 = 8 << 20;
 /// Requests in flight at once, over all queries.
 const MAX_CONCURRENT: usize = 32;
+/// Bytes of responses in memory at once, over all queries. A joined request also
+/// returns the gaps, which stay until the wanted blocks have been copied out, so
+/// the number of requests alone would allow MAX_CONCURRENT * MAX_JOINED = 256 MB.
+const MAX_HELD: u64 = 32 << 20;
+/// A response this large that is all one block is passed on instead of copied. Below
+/// it, the bytes may be part of a larger network buffer that they would keep alive.
+const PASS_ON: usize = 1 << 20;
 /// On top of the retries inside the S3 client.
 const ATTEMPTS: u32 = 3;
 const RETRY_PAUSE: Duration = Duration::from_millis(50);
@@ -46,14 +53,24 @@ impl BlockKey {
 /// on the same `done`.
 #[derive(Clone)]
 struct Fetch {
-    span: Range<u64>,
+    /// Sorted by start, then end, without repeats.
+    ranges: Arc<[Range<u64>]>,
     done: Shared<BoxFuture<'static, Fetched>>,
+}
+
+impl Fetch {
+    fn position(&self, r: &Range<u64>) -> Option<usize> {
+        self.ranges.binary_search_by_key(&(r.start, r.end), |r| (r.start, r.end)).ok()
+    }
 }
 
 #[derive(Clone)]
 struct Fetched {
     requests: u32,
-    data: Result<Bytes, Arc<Error>>,
+    /// Including the gaps.
+    bytes: u64,
+    /// One for each range, `None` if the object ends before it does.
+    blocks: Result<Arc<[Option<Bytes>]>, Arc<Error>>,
 }
 
 type InFlight = Arc<Mutex<HashMap<BlockKey, Fetch>>>;
@@ -65,6 +82,8 @@ pub struct BlockCache {
     blocks: Cache<BlockKey, Bytes>,
     in_flight: InFlight,
     slots: Arc<Semaphore>,
+    /// One permit for each byte of a response.
+    held: Arc<Semaphore>,
 }
 
 /// Where the bytes for one requested range will come from.
@@ -86,7 +105,13 @@ impl BlockCache {
             .max_capacity(max_bytes)
             .weigher(|_, block: &Bytes| u32::try_from(block.len() + ENTRY_OVERHEAD).unwrap_or(u32::MAX))
             .build();
-        Self { store, blocks, in_flight: InFlight::default(), slots: Arc::new(Semaphore::new(MAX_CONCURRENT)) }
+        Self {
+            store,
+            blocks,
+            in_flight: InFlight::default(),
+            slots: Arc::new(Semaphore::new(MAX_CONCURRENT)),
+            held: Arc::new(Semaphore::new(MAX_HELD as usize)),
+        }
     }
 
     /// A reader for one query. With `fresh`, it neither reads nor fills the cache.
@@ -138,17 +163,16 @@ impl BlockCache {
     /// Runs the fetch in its own task, so it completes and fills the cache even if
     /// the query that wanted it first is cancelled.
     fn start(&self, object: &Arc<str>, group: Group, in_flight: &mut HashMap<BlockKey, Fetch>) -> Fetch {
-        let keys: Vec<_> = group.blocks.iter().map(|r| BlockKey::new(object, r)).collect();
+        let keys: Vec<_> = group.ranges.iter().map(|r| BlockKey::new(object, r)).collect();
         let landing = Landing { keys: keys.clone(), in_flight: self.in_flight.clone() };
-        let (cache, object, span) = (self.clone(), object.clone(), group.span.clone());
+        let ranges: Arc<[_]> = group.ranges.into();
+        let (cache, object, wanted) = (self.clone(), object.clone(), ranges.clone());
         let task = tokio::spawn(async move {
-            let fetched = cache.fetch(&object, span.clone()).await;
-            if let Ok(data) = &fetched.data {
-                for key in &landing.keys {
-                    // A copy, because a slice would keep the whole response alive.
-                    let block = slice(data, &span, &(key.start..key.end)).map(|b| Bytes::copy_from_slice(&b));
+            let fetched = cache.fetch(&object, group.span, &wanted).await;
+            if let Ok(blocks) = &fetched.blocks {
+                for (key, block) in landing.keys.iter().zip(&**blocks) {
                     if let Some(block) = block {
-                        cache.blocks.insert(key.clone(), block);
+                        cache.blocks.insert(key.clone(), block.clone());
                     }
                 }
                 cache.blocks.run_pending_tasks();
@@ -156,39 +180,57 @@ impl BlockCache {
             drop(landing);
             fetched
         });
-        let done = task.map(|r| r.unwrap_or_else(|e| Fetched { requests: 1, data: Err(Arc::new(Error::storage(e))) }));
-        let fetch = Fetch { span: group.span, done: done.boxed().shared() };
+        let failed = |e| Fetched { requests: 1, bytes: 0, blocks: Err(Arc::new(Error::storage(e))) };
+        let fetch = Fetch { ranges, done: task.map(move |r| r.unwrap_or_else(failed)).boxed().shared() };
         in_flight.extend(keys.into_iter().map(|key| (key, fetch.clone())));
         fetch
     }
 
-    async fn fetch(&self, object: &str, span: Range<u64>) -> Fetched {
+    async fn fetch(&self, object: &str, span: Range<u64>, ranges: &[Range<u64>]) -> Fetched {
         let mut requests = 0;
         loop {
             requests += 1;
-            let result = {
-                // The semaphore is never closed, so this always holds a slot.
-                let _slot = self.slots.acquire().await;
-                self.store.get_range(&Path::from(object), span.clone()).await
-            };
-            let error = match result {
-                Ok(data) => return Fetched { requests, data: Ok(data) },
+            let error = match self.attempt(&Path::from(object), &span, ranges).await {
+                Ok((bytes, blocks)) => return Fetched { requests, bytes, blocks: Ok(blocks.into()) },
                 Err(error) => error,
             };
             let hopeless = matches!(error, object_store::Error::NotFound { .. });
             if hopeless || requests >= ATTEMPTS {
-                return Fetched { requests, data: Err(Arc::new(storage_error(error))) };
+                return Fetched { requests, bytes: 0, blocks: Err(Arc::new(storage_error(error))) };
             }
             tokio::time::sleep(RETRY_PAUSE * requests).await;
         }
     }
 
+    /// Returns the size of the response and the blocks in it. The response itself is
+    /// gone by then, unless it is a single block.
+    async fn attempt(
+        &self,
+        object: &Path,
+        span: &Range<u64>,
+        ranges: &[Range<u64>],
+    ) -> object_store::Result<(u64, Vec<Option<Bytes>>)> {
+        // The semaphores are never closed, so both are always acquired. They are
+        // released after `data` is dropped, because locals drop in reverse order.
+        let _slot = self.slots.acquire().await;
+        // A single block may be larger than the limit. It then waits to be alone.
+        let share = (span.end - span.start).min(MAX_HELD) as u32;
+        let _held = self.held.acquire_many(share).await;
+        let data = self.store.get_range(object, span.clone()).await?;
+        if ranges == [span.clone()] && data.len() >= PASS_ON && slice(&data, span, span).is_some() {
+            return Ok((data.len() as u64, vec![Some(data)]));
+        }
+        let copy = |r| slice(&data, span, r).map(|b| Bytes::copy_from_slice(&b));
+        Ok((data.len() as u64, ranges.iter().map(copy).collect()))
+    }
+
     /// The same requests as a cold query would make, sharing nothing.
     fn plan_fresh(&self, object: &Arc<str>, ranges: &[Range<u64>]) -> Plan {
         let start = |group: Group| {
-            let (cache, object, span) = (self.clone(), object.clone(), group.span.clone());
-            let done = async move { cache.fetch(&object, span).await };
-            Fetch { span: group.span, done: done.boxed().shared() }
+            let ranges: Arc<[_]> = group.ranges.into();
+            let (cache, object, wanted) = (self.clone(), object.clone(), ranges.clone());
+            let done = async move { cache.fetch(&object, group.span, &wanted).await };
+            Fetch { ranges, done: done.boxed().shared() }
         };
         let started: Vec<_> = coalesce(ranges.to_vec()).into_iter().map(start).collect();
         let sources = resolve(ranges.iter().map(|_| None).collect(), ranges, &started);
@@ -219,7 +261,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Blocks that will be fetched with one request.
 struct Group {
     span: Range<u64>,
-    blocks: Vec<Range<u64>>,
+    ranges: Vec<Range<u64>>,
 }
 
 fn coalesce(mut ranges: Vec<Range<u64>>) -> Vec<Group> {
@@ -233,22 +275,22 @@ fn coalesce(mut ranges: Vec<Range<u64>>) -> Vec<Group> {
                     && r.end.max(g.span.end) - g.span.start <= MAX_JOINED =>
             {
                 g.span.end = g.span.end.max(r.end);
-                g.blocks.push(r);
+                g.ranges.push(r);
             }
-            _ => groups.push(Group { span: r.clone(), blocks: vec![r] }),
+            _ => groups.push(Group { span: r.clone(), ranges: vec![r] }),
         }
     }
     groups
 }
 
-/// Points every range without a source at the fetch that covers it.
+/// Points every range without a source at the fetch that returns it.
 fn resolve(found: Vec<Option<Source>>, ranges: &[Range<u64>], started: &[Fetch]) -> Vec<Source> {
-    let covering = |r: &Range<u64>| started.iter().find(|f| f.span.start <= r.start && r.end <= f.span.end);
+    let returning = |r: &Range<u64>| started.iter().find(|f| f.position(r).is_some());
     let empty = || Source::Ready(Bytes::new());
     found
         .into_iter()
         .zip(ranges)
-        .map(|(source, r)| source.unwrap_or_else(|| covering(r).map_or_else(empty, |f| Source::Wait(f.clone()))))
+        .map(|(source, r)| source.unwrap_or_else(|| returning(r).map_or_else(empty, |f| Source::Wait(f.clone()))))
         .collect()
 }
 
@@ -340,8 +382,8 @@ impl BlobReader for TracedReader {
         let fetched = join_all(plan.started.iter().map(|f| f.done.clone())).await;
         let mut blocks =
             join_all(plan.sources.into_iter().zip(&wanted).map(|(s, r)| receive(key, s, r))).await.into_iter();
-        let bytes = fetched.iter().filter_map(|f| f.data.as_ref().ok()).map(|d| d.len() as u64).sum();
-        self.push(key, fetched.iter().map(|f| f.requests).sum(), bytes, plan.cache_hits, since);
+        let (requests, bytes) = fetched.iter().fold((0, 0), |sum, f| (sum.0 + f.requests, sum.1 + f.bytes));
+        self.push(key, requests, bytes, plan.cache_hits, since);
         let mut next = || blocks.next().unwrap_or_else(|| Err(Error::corrupt("reader returned no data")));
         ranges.iter().map(|r| if r.is_empty() { Ok(Bytes::new()) } else { next() }).collect()
     }
@@ -352,8 +394,10 @@ async fn receive(key: &str, source: Source, range: &Range<u64>) -> Result<Bytes>
         Source::Ready(block) => return Ok(block),
         Source::Wait(fetch) => fetch,
     };
-    let data = fetch.done.await.data.map_err(|e| share(&e))?;
-    slice(&data, &fetch.span, range).ok_or_else(|| Error::corrupt(format!("{key} ends before {}", range.end)))
+    let position = fetch.position(range);
+    let blocks = fetch.done.await.blocks.map_err(|e| share(&e))?;
+    let block = position.and_then(|i| blocks.get(i)).cloned().flatten();
+    block.ok_or_else(|| Error::corrupt(format!("{key} ends before {}", range.end)))
 }
 
 fn micros(d: Duration) -> u64 {
