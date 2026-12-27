@@ -143,8 +143,8 @@ Comparing a query with every vector would mean downloading them all. Instead:
   than choosing the next nearest (SOAR, NeurIPS 2023).
 - **Short codes.** Each vector is stored with 2 bits per number (RaBitQ, SIGMOD 2024 and
   2025). Codes give an estimate of the similarity and a bound on its error.
-- **Reranking.** The 40 most promising candidates are compared again with 8 bits per
-  number.
+- **Reranking.** The 40 most promising candidates, or 120 if keywords are used too, are
+  compared again with 8 bits per number.
 - **File order.** Similar clusters, and similar vectors inside a cluster, are stored
   side by side. One request can then fetch several.
 
