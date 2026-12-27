@@ -39,7 +39,7 @@ pub struct EngineConfig {
     pub dim: usize,
     pub cache_bytes: u64,
     pub default_probes: usize,
-    /// Candidates reranked with int8 vectors, as a multiple of the result count.
+    /// Rows reranked with int8 vectors, or twice the result count if that is more.
     pub rerank: usize,
     pub wal: WalConfig,
     /// Compact in the background after this many WAL entries. `None` disables it.
@@ -64,7 +64,7 @@ impl Default for EngineConfig {
             dim: 256,
             cache_bytes: 128 << 20,
             default_probes: 32,
-            rerank: 10,
+            rerank: 40,
             wal: WalConfig::default(),
             compact_after: Some(32),
             compact_after_docs: 4_000,
