@@ -53,10 +53,10 @@ limits allow made 196.
 
 - It refills at 179 requests a minute (8 million over 31 days) and holds at most 1,792,
   which is 10 minutes' worth.
-- A finished search is charged what its trace says. `stats` and searches for a namespace
-  that doesn't exist have no trace, so they are charged what the store saw being read
-  meanwhile. A search that fails, times out or loses its caller is charged that or 200,
-  whichever is more.
+- A finished search is charged what its trace says. `stats`, opening `COLDSEEK_NAMESPACE`
+  at startup, and searches for a namespace that doesn't exist have no trace, so they are
+  charged what the store saw being read meanwhile. A call that fails, times out or loses
+  its caller is charged that or 200, whichever is more.
 - A running call holds 200 until its cost is known. One that costs more puts the budget
   in debt, and the next caller waits until that is earned back.
 - When fewer than 200 are left the reply is 429 `budget_used_up` with `Retry-After`.

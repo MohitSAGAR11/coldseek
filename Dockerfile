@@ -36,5 +36,9 @@ FROM gcr.io/distroless/cc-debian13:nonroot
 COPY --from=model /model /model
 COPY --from=build /src/target/release/coldseek-server /coldseek-server
 ENV COLDSEEK_MODEL_DIR=/model
+# glibc keeps a heap for every few threads, and searches leave large holes in each.
+# With its default, 8 heavy searches at once took a server on 100,000 papers to
+# 454 MB in 3 minutes and still rising. With two heaps it stayed at 259 MB.
+ENV MALLOC_ARENA_MAX=2
 EXPOSE 8080
 ENTRYPOINT ["/coldseek-server"]
